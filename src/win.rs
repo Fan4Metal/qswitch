@@ -85,7 +85,7 @@ pub fn double_click_time() -> f64 {
 
 /// HTTPS GET of `path` on `host` (see [`https_stream`]), the body kept in
 /// memory and refused past `limit` bytes. Returns the status code and the
-/// body, which is empty unless the status is 200.
+/// body.
 pub fn https_get(
     host: &str,
     path: &str,
@@ -108,10 +108,11 @@ pub fn https_get(
 /// HTTPS GET of `path` on `host` through WinHTTP, which brings the system's
 /// TLS and proxy settings (no HTTP crate) and follows redirects (a release
 /// file on github.com is served from another host); `headers` are extra
-/// request lines joined with `\r\n`. Returns the status code; the body is
-/// handed to `body` piece by piece only when it is 200, and an error from
-/// `body` (a download cancelled) stops the transfer. Blocks for up to
-/// `timeout_ms` per step, so call it off the UI thread.
+/// request lines joined with `\r\n`. Returns the status code; the body,
+/// whatever the status, is handed to `body` piece by piece, and an error
+/// from `body` (a download cancelled) stops the transfer. Blocks for up to
+/// `timeout_ms` per step, so call it off the UI thread. The same function
+/// in every app of the family (metalamp's lyrics use it too).
 pub fn https_stream(
     host: &str,
     path: &str,
@@ -161,6 +162,13 @@ pub fn https_stream(
             null(),
             WINHTTP_FLAG_SECURE,
         ))?;
+        // Answers compressed, which WinHTTP unpacks itself (Windows 8.1
+        // and later; refused before, then asked plain): on metalamp's
+        // machine an answer of LRCLIB's of 47 KB stalled after 25 KB sent
+        // plain (HTTPS scanning on the way, it seems) until the timeout,
+        // and came whole at once compressed.
+        let unpack = WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE;
+        WinHttpSetOption(request.0, WINHTTP_OPTION_DECOMPRESSION, (&raw const unpack).cast(), size_of::<u32>() as u32);
         check(WinHttpSendRequest(
             request.0,
             headers.as_ptr(),
@@ -181,9 +189,6 @@ pub fn https_stream(
             &mut len,
             null_mut(),
         ))?;
-        if status != 200 {
-            return Ok(status);
-        }
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let mut read = 0u32;
@@ -257,15 +262,13 @@ fn winhttp_error() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn sha256_of_known_texts() {
         let hex = |d: [u8; 32]| d.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        let empty = Sha256::new().unwrap().finish().unwrap();
+        let empty = super::Sha256::new().unwrap().finish().unwrap();
         assert_eq!(hex(empty), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
         // Fed in pieces, as a download is.
-        let mut hash = Sha256::new().unwrap();
+        let mut hash = super::Sha256::new().unwrap();
         hash.update(b"a").unwrap();
         hash.update(b"bc").unwrap();
         assert_eq!(hex(hash.finish().unwrap()), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
