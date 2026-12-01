@@ -128,7 +128,7 @@ A click on the icon only switches the layout of the window that was in front, an
 <details>
 <summary>The command line</summary>
 
-A second start of `qswitch.exe` only brings the window of the running copy forward. `qswitch.exe --pause`, `--resume` and `--quit` tell the running copy what to do (for scripts and game launchers); `--hidden` starts it without the window (the autostart entry); `--version` and `--help` print to the console.
+A second start of `qswitch.exe` only brings the window of the running copy forward. `qswitch.exe --pause`, `--resume` and `--quit` tell the running copy what to do (for scripts and game launchers); `--hidden` starts it without the window (the autostart entry); `--updates on` and `--updates off` turn the update check at start-up on or off (the installer runs them); `--version` and `--help` print to the console.
 
 </details>
 
@@ -142,7 +142,7 @@ A second start of `qswitch.exe` only brings the window of the running copy forwa
 
 ## Update check and privacy
 
-The update check is optional and off by default. With **Check for updates at start-up (once a day)** enabled in the About window, the program asks the GitHub Releases API (`api.github.com`) for the latest release at most once a day; **Check now** in the same window asks at once. The request carries nothing but the program version in its `User-Agent` header, and nothing is downloaded or installed: when a newer release exists, a button with its version appears beside the About button and opens the release page in the browser. Otherwise the program does not access the network.
+The update check is optional. The installer offers it as a task, selected for a first installation; the portable copy has it off by default; **Check for updates at start-up (once a day)** in the About window turns it on or off at any time. When it is on, the program asks the GitHub Releases API (`api.github.com`) for the latest release at most once a day; **Check now** in the same window asks at once. The request carries nothing but the program version in its `User-Agent` header, and nothing is downloaded at this stage. When a newer release exists, a button with its version appears beside the About button; its menu opens the release page in the browser and, in an installed copy, installs the update: the installer is downloaded from the release into the temporary folder, its size and SHA-256 are checked against the release, then the program ends, the installer runs with its progress window only, keeping the choices of the previous installation, and the program starts again in the notification area. A portable copy offers the release page only. Otherwise the program does not access the network.
 
 The keys typed are kept in memory only as long as they can still be converted (until the caret moves), and are never written to disk; the Status page's list of recent conversions is off until its check box is turned on, lives in memory while it is on and goes with the program. The one exception is the check box on the Status page that writes a trace of the keys to a file next to the settings, for finding out what a program does with the converted text; it is off at every start. While either is on, the toolbar says so in red and the icon in the notification area turns red, since passwords are typed and converted like any other word.
 

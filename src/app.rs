@@ -368,6 +368,22 @@ impl App {
         self.settings.save();
     }
 
+    /// The update's installer, downloaded and checked: started, and the
+    /// program ends for it (the installer starts it again in the tray,
+    /// tools/setup.iss).
+    fn install_update(&mut self) {
+        match self.updates.launch_installer() {
+            Ok(()) => self.quit(),
+            Err(e) => {
+                log::warn!("{e}");
+                crate::win::error_box(
+                    "qswitch",
+                    &tr!(format!("The update could not be installed.\n\n{e}"), format!("Не удалось установить обновление.\n\n{e}")),
+                );
+            }
+        }
+    }
+
     /// End the program: settings written, the hooks and the icon removed.
     fn quit(&mut self) -> ! {
         self.exiting = true;
@@ -588,10 +604,8 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if let Some(tag) = self.updates.newer().map(str::to_owned)
-                    && crate::ui::update_button(ui, &tag).clicked()
-                {
-                    crate::win::shell_open(crate::update::release_url(&tag));
+                if self.updates.newer().is_some() {
+                    crate::ui::update_button(ui, &mut self.updates);
                 }
                 if crate::ui::about_button(ui).clicked() {
                     self.about.toggle();
@@ -642,6 +656,9 @@ impl eframe::App for App {
     /// something wakes the context: the hook thread's events, the tray.
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.updates.poll();
+        if self.updates.take_install_request() {
+            self.install_update();
+        }
         self.take_events();
         self.take_hooked(ctx);
         self.follow_settings();

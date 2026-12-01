@@ -50,10 +50,16 @@ Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 [CustomMessages]
 english.AutoStart=Start with Windows (in the notification area)
 russian.AutoStart=Запускать вместе с Windows (в области уведомлений)
+english.UpdatesGroup=Updates:
+russian.UpdatesGroup=Обновления:
+english.UpdatesTask=Check for updates at start-up (once a day)
+russian.UpdatesTask=Проверять обновления при запуске (раз в сутки)
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "autostart"; Description: "{cm:AutoStart}"; GroupDescription: "{cm:AdditionalIcons}"
+; Its initial state is the program's own setting (CurPageChanged below).
+Name: "checkupdates"; Description: "{cm:UpdatesTask}"; GroupDescription: "{cm:UpdatesGroup}"
 
 [Registry]
 ; The same value the program writes for its "Start with Windows" setting
@@ -71,8 +77,14 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+; The update check, written into the settings by the program itself
+; (--updates); a silent installation (an update the program installs, or
+; make_release.py --install) leaves the setting as it is.
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--updates on"; Flags: runhidden waituntilterminated skipifsilent; Tasks: checkupdates
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--updates off"; Flags: runhidden waituntilterminated skipifsilent; Tasks: not checkupdates
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
-; A silent installation (make_release.py --install) over a running copy:
+; A silent installation (make_release.py --install, or an update the program
+; installs, src\update.rs) over a running copy:
 ; the copy was closed by CloseApplications; start it again in the tray.
 Filename: "{app}\{#MyAppExeName}"; Parameters: "--hidden"; Flags: nowait; Check: WizardSilent
 
@@ -91,3 +103,35 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--quit"; Flags: runhidden waitun
 ;   PrepareToInstall and [UninstallRun]) and offering to delete the settings
 ;   on uninstallation (CurUninstallStepChanged): qrec/tools/setup.iss.
 ; - MinVersion=10.0.19041 when an API needs Windows 10 2004: qrec.
+
+[Code]
+// The update check as the program has it (About may have changed it since
+// the last installation): off only when its settings say so, so that a
+// first installation has it on. The settings of an installed copy, in the
+// profile: JSON (`"check_updates": false`) or eframe's RON storage, which
+// keeps the value as a string (`"check_updates": "false"`).
+function UpdatesEnabled: Boolean;
+var
+  Settings: AnsiString;
+begin
+  Result := True;
+  if LoadStringFromFile(ExpandConstant('{userappdata}\qswitch\config\settings.json'), Settings) then
+    Result := (Pos('"check_updates": false', Settings) = 0) and (Pos('"check_updates": "false"', Settings) = 0);
+end;
+
+var
+  UpdatesTaskSet: Boolean;
+
+// The update check's task set from the setting when its page is first
+// shown, not again when the page is reached with Back and Next.
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID = wpSelectTasks) and not UpdatesTaskSet then
+  begin
+    UpdatesTaskSet := True;
+    if UpdatesEnabled then
+      WizardSelectTasks('checkupdates')
+    else
+      WizardSelectTasks('!checkupdates');
+  end;
+end;

@@ -81,6 +81,24 @@ fn main() -> eframe::Result {
                 println!("  --quit     end the running copy (the installer)");
                 println!("  --pause    tell the running copy to let the keys through");
                 println!("  --resume   tell it to work again");
+                println!("  --updates on|off   check for updates at start-up (once a day) or not (the installer)");
+                return Ok(());
+            }
+            Some("--updates") => {
+                // The installer's task: the update check at start-up on or
+                // off, as About's checkbox sets it (tools/setup.iss).
+                let on = match args.next().as_ref().and_then(|a| a.to_str()) {
+                    Some("on") => true,
+                    Some("off") => false,
+                    _ => {
+                        win::attach_parent_console();
+                        eprintln!("--updates needs on or off");
+                        std::process::exit(2);
+                    }
+                };
+                let mut stored = settings::Settings::load();
+                stored.check_updates = on;
+                stored.save();
                 return Ok(());
             }
             Some("--hidden") => hidden = true,
