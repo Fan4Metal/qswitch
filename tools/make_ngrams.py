@@ -11,11 +11,15 @@ tables go to data/ngrams_<lang>.bin, which the program embeds.
     python tools/make_ngrams.py            # build the tables and print the calibration
     python tools/make_ngrams.py --check    # the calibration only (the tables as built)
 
-The calibration types the most frequent words of each language in the
-other layout of the QWERTY/ЙЦУКЕН pair and prints how the margin (the
-cost read in the layout the word was typed in, minus the cost read in the
-other one) is distributed for right and for wrong words, so the
-thresholds in lang.rs can be chosen with their false-alarm rates known.
+The calibration types the most frequent words of each language, alone and
+followed by a comma or a period, right and in the other layout of the
+QWERTY/ЙЦУКЕН pair, and judges them as src/lang.rs and src/engine.rs do
+(`score` and `decide` here mirror `Lang::score` and `lang::decide`): how
+many words typed right the automatic switch converts (false alarms), how
+many typed in the other layout it catches, and how often the gesture gives
+the word meant, for each pair of thresholds; rates are counted per word
+and weighted by the word's count (tokens). The thresholds in lang.rs are
+chosen with these numbers.
 """
 
 import math
@@ -40,11 +44,24 @@ K = 0.02
 FLOOR = 4.0
 SCALE = 16.0
 
-# The keys of the pair, for the calibration: the same key in each layout.
-EN_KEYS = "qwertyuiop[]asdfghjkl;'zxcvbnm,."
-RU_KEYS = "йцукенгшщзхъфывапролджэячсмитьбю"
-EN_TO_RU = dict(zip(EN_KEYS, RU_KEYS))
-RU_TO_EN = dict(zip(RU_KEYS, EN_KEYS))
+# The keys of the pair, for the calibration: the same key in each layout,
+# plain and with Shift.
+EN_KEYS = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./" + '~QWERTYUIOP{}ASDFGHJKL:"ZXCVBNM<>?' + "@#$^&"
+RU_KEYS = "ёйцукенгшщзхъфывапролджэячсмитьбю." + "ЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ," + '"№;:?'
+TO_LAYOUT = {"ru": dict(zip(EN_KEYS, RU_KEYS)), "en": dict(zip(RU_KEYS, EN_KEYS))}
+OTHER = {"en": "ru", "ru": "en"}
+
+# Mirrors of src/lang.rs: what a sign before or after a word costs, the
+# price of a capital inside a word in lower case and of a reading that
+# keeps a sign as typed while its letters are converted.
+LEAD = {'"': 2.0, "(": 2.3, "«": 2.0, "'": 2.8}
+TAIL = {",": 1.0, ".": 1.1, "?": 1.6, "!": 1.7, ":": 2.0, ";": 2.3, ")": 2.3, '"': 2.0, "'": 2.6, "»": 2.0, "…": 2.0}
+INNER_CAPITAL = 3.0
+KEEP = 1.0
+KEEP_SIGN = 0.25
+MIN_LETTERS = 3
+# The signs of a path, an address or code (src/engine.rs NOT_A_WORD).
+NOT_A_WORD = "/\\@:#&=%+_~^|<>{}()[]*$`\""
 
 
 def words_of(lang):
@@ -105,44 +122,134 @@ def cost(table, alphabet, word):
     return total / (len(seq) - 2) / SCALE
 
 
-def percentiles(values, points=(1, 5, 25, 50, 75, 95, 99)):
-    values = sorted(values)
-    if not values:
-        return "none"
-    return "  ".join(f"p{p}={values[min(len(values) - 1, int(len(values) * p / 100))]:.2f}" for p in points)
+def score(table, lang, reading):
+    """A reading as a word of `lang` with signs about it (`Lang::score`):
+    (total cost, letters' mean cost per trigram, letters), or None."""
+    alphabet = ALPHABETS[lang]
+    is_letter = [c.lower() in alphabet for c in reading]
+    if not any(is_letter):
+        return None
+    first = is_letter.index(True)
+    last = len(reading) - is_letter[::-1].index(True)
+    core = reading[first:last]
+    if not all(is_letter[first:last]):
+        return None
+    edges = 0.0
+    for c in reading[:first]:
+        if c not in LEAD:
+            return None
+        edges += LEAD[c]
+    for c in reading[last:]:
+        if c not in TAIL:
+            return None
+        edges += TAIL[c]
+    if any(c.isupper() for c in core[1:]) and any(c.islower() for c in core):
+        edges += INNER_CAPITAL
+    mean = cost(table, alphabet, core.lower())
+    trigrams = len(core) + 1
+    return (mean * trigrams + edges, mean, len(core))
+
+
+def readings(keys):
+    """The readings of a word's keys, (typed, other) pairs: each a string
+    and its price, all keys in the other layout first, then those keeping
+    the signs typed at either end (`Engine::readings`)."""
+    n = len(keys)
+    signs = [not t.isalnum() and not t.isspace() for t, _ in keys]
+    lead = min(3, next((i for i, s in enumerate(signs) if not s), n))
+    tail = min(3, next((i for i, s in enumerate(reversed(signs)) if not s), n))
+
+    def price(kept):
+        if not kept:
+            return 0.0
+        return KEEP if any(o.isalnum() for _, o in kept) else KEEP_SIGN
+
+    out = []
+    for a in range(lead + 1):
+        for b in range(tail + 1):
+            if a + b >= n:
+                continue
+            s = "".join(t if i < a or i >= n - b else o for i, (t, o) in enumerate(keys))
+            out.append((s, price(keys[:a]) + price(keys[n - b :])))
+    return out
+
+
+def decide(tables, keys, cur, margin, cap, auto):
+    """The gesture's (auto False) or the automatic switch's choice for a
+    word's keys typed in `cur`'s layout: the string shown after, or None
+    when the automatic switch leaves it (`lang::decide`)."""
+    oth = OTHER[cur]
+    if auto:
+        if any(t.isdigit() for t, _ in keys):
+            return None
+        for i, (t, o) in enumerate(keys):
+            both_signs = not t.isalnum() and not o.isalnum()
+            edge_ok = (i == 0 and o in LEAD) or (i == len(keys) - 1 and o in TAIL)
+            if both_signs and t in NOT_A_WORD and not edge_ok:
+                return None
+    typed = score(tables[cur], cur, "".join(t for t, _ in keys))
+    best = None
+    for s, price in readings(keys):
+        sc = score(tables[oth], oth, s)
+        if sc is None:
+            continue
+        if auto and (sc[2] < MIN_LETTERS or sc[1] > cap):
+            continue
+        if best is None or sc[0] + price < best[0]:
+            best = (sc[0] + price, s)
+    if not auto:
+        return best[1] if best else "".join(o for _, o in keys)
+    if best is None:
+        return None
+    if typed is None or typed[0] - best[0] > margin * (typed[2] + 1):
+        return best[1]
+    return None
 
 
 def calibrate(tables, words):
-    """Right words and wrong-layout words: the margin and the other cost."""
-    for lang, other, to_other in (("en", "ru", EN_TO_RU), ("ru", "en", RU_TO_EN)):
-        right = []  # (margin, cost of the other reading) for a word typed right
-        wrong = []  # the same for the word typed in the other layout
-        for word, _ in words[lang][:20000]:
-            if len(word) < 3:
-                continue
-            own = cost(tables[lang], ALPHABETS[lang], word)
-            mapped = "".join(to_other.get(c, c) for c in word)
-            foreign = cost(tables[other], ALPHABETS[other], mapped)
-            # Typed right: the current reading is `word` in `lang`, the other
-            # reading is `mapped` in `other`.
-            if own is not None:
-                right.append((own - (foreign if foreign is not None else 99), foreign))
-            # Typed in the other layout: the screen shows `mapped`, read in
-            # `other`; the other reading is `word` in `lang`.
-            if own is not None:
-                wrong.append(((foreign if foreign is not None else 99) - own, own))
-        print(f"\n{lang} words ({len(right)}), typed right: margin (current - other), lower is safer")
-        print("  ", percentiles([m for m, _ in right]))
-        print(f"{lang} words typed in the {other} layout: margin, higher is easier to catch")
-        print("  ", percentiles([m for m, _ in wrong]))
-        print(f"  their true reading's cost: ", percentiles([c for _, c in wrong]))
-        for margin, plausible in ((1.0, 3.0), (1.5, 2.5), (2.0, 2.5), (2.5, 2.0), (3.0, 2.0)):
-            false_alarms = sum(1 for m, c in right if m > margin and c is not None and c < plausible)
-            caught = sum(1 for m, c in wrong if m > margin and c is not None and c < plausible)
-            print(
-                f"  margin>{margin} & other<{plausible}: false alarms {false_alarms / len(right):.4%}, "
-                f"caught {caught / len(wrong):.2%}"
-            )
+    """Words typed right and in the other layout, with a sign after them
+    and without: what the automatic switch and the gesture make of them."""
+    pairs = ((1.0, 3.0), (1.3, 2.5), (1.5, 2.5), (2.0, 2.5), (2.5, 2.0))
+    for lang in ("en", "ru"):
+        oth = OTHER[lang]
+        to_oth = TO_LAYOUT[oth]
+        top = [(w, c) for w, c in words[lang][:20000] if len(w) >= 2]
+        total = sum(c for _, c in top)
+        print(f"\n{lang}: {len(top)} words; per word / weighted by count")
+        for sign in ("", ",", "."):
+            # Right: typed in its own layout. Blind: every key pressed as in
+            # its own layout while the other was on (`ghbdtn/` for
+            # `привет.`). Seen: the letters blind, the sign as the other
+            # layout has it (`ghbdtn.`).
+            cases = {
+                "right": [(w, c, [(ch, to_oth.get(ch, ch)) for ch in w + sign], None) for w, c in top],
+                "blind": [(w, c, [(to_oth.get(ch, ch), ch) for ch in w + sign], w + sign) for w, c in top],
+            }
+            if sign:
+                cases["seen"] = [
+                    (w, c, [(to_oth.get(ch, ch), ch) for ch in w] + [(sign, TO_LAYOUT[lang].get(sign, sign))], w + sign)
+                    for w, c in top
+                ]
+            print(f"  {repr(sign) if sign else 'no sign'}")
+            for kind, items in cases.items():
+                cur = lang if kind == "right" else oth
+                if kind != "right":
+                    ok = [(c, decide(tables, k, cur, 0, 0, False) == want) for _, c, k, want in items]
+                    print(f"    {kind:5} gesture right: {rate(ok, total)}")
+                for margin, cap in pairs:
+                    ok = [(c, decide(tables, k, cur, margin, cap, True) == want) for _, c, k, want in items]
+                    if kind == "right":
+                        bad = [(c, not good) for c, good in ok]
+                        print(f"    {kind:5} margin {margin} cap {cap}: false alarms {rate(bad, total)}")
+                    else:
+                        print(f"    {kind:5} margin {margin} cap {cap}: caught {rate(ok, total)}")
+
+
+def rate(flags, total):
+    """`flags`: (count, true or false); the share true, per word and by count."""
+    n = sum(1 for _, f in flags if f)
+    weighted = sum(c for c, f in flags if f)
+    return f"{n / len(flags):7.3%} / {weighted / total:7.3%}"
 
 
 def main():

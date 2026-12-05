@@ -14,6 +14,8 @@
 
 use std::collections::VecDeque;
 
+use crate::lang::{Confidence, Lang};
+
 /// Virtual-key codes the machine knows by number.
 #[allow(dead_code)]
 pub mod vk {
@@ -84,14 +86,13 @@ pub struct Config {
     /// Two taps make the gesture when the second starts within this of
     /// the first's release.
     pub gap_ms: u64,
-    /// The automatic switch; `None`: off, or a pair with a language the
-    /// program has no table for.
-    pub auto: Option<Auto>,
-    /// Signs typed at either end of a word (`"ghbdtn"`: the quotes are
-    /// `Э` in the other layout) were meant as typed and are not flipped;
-    /// the word's letters are. A word that starts or ends with a letter on
-    /// such a key (`,eltn` for `будет`) then keeps the sign.
-    pub signs_as_typed: bool,
+    /// The language of each layout of the pair; `None` for a pair with a
+    /// language the program has no table for: the gesture then flips
+    /// every key of the word, with no choice of what to keep as typed.
+    pub langs: Option<[Lang; 2]>,
+    /// The automatic switch (`lang::choose` decides) and how sure it must
+    /// be; `None`: off (always so without `langs`).
+    pub auto: Option<Confidence>,
 }
 
 impl Default for Config {
@@ -101,25 +102,18 @@ impl Default for Config {
             caps_lock_switch: false,
             tap_ms: 250,
             gap_ms: 350,
+            langs: None,
             auto: None,
-            signs_as_typed: false,
         }
     }
 }
 
-/// The automatic switch: a word typed in the wrong layout is converted at
-/// the space after it, as the gesture would (`lang::wrong_layout` decides).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Auto {
-    /// The language of each layout of the pair.
-    pub langs: [crate::lang::Lang; 2],
-    pub confidence: crate::lang::Confidence,
-}
-
-/// Characters a word is left alone for: a path, an address, code.
+/// Signs a word is left alone for by the automatic switch when they are
+/// signs in both layouts: a path, an address, code. Not at an end where
+/// the other layout makes them a word's sign (`ghbdtn/` is `привет.`).
 const NOT_A_WORD: &str = "/\\@:#&=%+_~^|<>{}()[]*$`\"";
-/// Words shorter than this are not judged: too little to go by.
-const MIN_AUTO_LEN: usize = 3;
+/// At most this many signs at each end of a word are tried as kept.
+const MAX_KEPT: usize = 3;
 /// Words the user put back after an automatic conversion are not
 /// converted again; this many are remembered (in memory only).
 const MAX_EXCEPTIONS: usize = 1000;
@@ -517,7 +511,7 @@ impl Engine {
     /// the wrong layout, is converted as the gesture would convert it,
     /// the space with it (it reaches the window before the replacement).
     fn auto_check(&mut self, layout: u8, verdict: &mut Verdict) {
-        let Some(auto) = self.config.auto else {
+        let Some(confidence) = self.config.auto else {
             return;
         };
         if self.auto_blocked {
@@ -533,28 +527,38 @@ impl Engine {
             .take_while(|t| !t.is_space())
             .count();
         let start = end - word_len;
-        // With the signs at the ends kept, the letters are judged first
-        // (`"ghbdtn` → `"привет`), then the whole word (`,eltn` → `будет`).
-        let (first, last) = self.letters(start, end);
-        // Letters put back once are left alone whatever signs stand by.
-        let letters: String = self
-            .line
-            .range(first..last)
-            .map(|t| t.char_in(layout))
-            .collect();
-        if self.exceptions.contains(&letters.to_lowercase()) {
+        if start == end {
             return;
         }
-        let range = if (first, last) != (start, end) && self.wrong_layout(first, last, layout, auto)
-        {
-            first..last
-        } else if self.wrong_layout(start, end, layout, auto) {
-            start..end
-        } else {
+        // Typed in this layout as it stands, nothing flipped, every key
+        // with a character in the other layout too.
+        let word = self.line.range(start..end);
+        if word.clone().any(|t| {
+            t.typed != layout || t.shown != layout || t.auto || t.chars[other as usize].is_none()
+        }) {
+            return;
+        }
+        if word.clone().any(|t| t.char_in(layout).is_ascii_digit()) {
+            return;
+        }
+        // A path, an address, code; but a sign at an end that the other
+        // layout makes a word's sign was typed blind with it.
+        for (i, t) in word.enumerate() {
+            let o = t.char_in(other);
+            let edge = (i == 0 && crate::lang::is_lead(o)) || (i == word_len - 1 && crate::lang::is_tail(o));
+            if t.is_sign() && NOT_A_WORD.contains(t.char_in(layout)) && !edge {
+                return;
+            }
+        }
+        // Letters put back once are left alone whatever signs stand by.
+        if self.exceptions.contains(&self.core_as_typed(start, end)) {
+            return;
+        }
+        let Some((lead, tail)) = self.choose(start, end, layout, Some(confidence)) else {
             return;
         };
         let from = self.screen();
-        for t in self.line.range_mut(range) {
+        for t in self.line.range_mut(start + lead..end - tail) {
             t.shown = other;
             t.auto = true;
         }
@@ -562,55 +566,91 @@ impl Engine {
         verdict.effects.push(Effect::SwitchLayout(other));
     }
 
-    /// The keys `start..end`, typed in `layout`, read as a word typed in
-    /// the wrong layout.
-    fn wrong_layout(&self, start: usize, end: usize, layout: u8, auto: Auto) -> bool {
-        if end - start < MIN_AUTO_LEN {
-            return false;
-        }
-        let other = 1 - layout;
-        let word = self.line.range(start..end);
-        // Typed in this layout as it stands, nothing flipped, every key
-        // with a character in the other layout too.
-        if word.clone().any(|t| {
-            t.typed != layout || t.shown != layout || t.auto || t.chars[other as usize].is_none()
-        }) {
-            return false;
-        }
-        let current: String = word.clone().map(|t| t.char_in(layout)).collect();
-        let other_text: String = word.map(|t| t.char_in(other)).collect();
-        if current
-            .chars()
-            .any(|c| c.is_ascii_digit() || NOT_A_WORD.contains(c))
-        {
-            return false;
-        }
-        if self.exceptions.contains(&current.to_lowercase()) {
-            return false;
-        }
-        crate::lang::wrong_layout(
-            &current,
-            &other_text,
-            auto.langs[layout as usize],
-            auto.langs[other as usize],
-            auto.confidence,
-        )
-    }
-
-    /// The keys of the word `start..end` that flip: all of them, or with
-    /// `signs_as_typed` those between the signs typed at either end (an
-    /// empty range at `end` when there are signs alone).
-    fn letters(&self, start: usize, end: usize) -> (usize, usize) {
-        if !self.config.signs_as_typed {
-            return (start, end);
-        }
+    /// The letters of the word `start..end` as typed, without the signs
+    /// typed at its ends, in lower case: what an exception is kept as.
+    fn core_as_typed(&self, start: usize, end: usize) -> String {
         let word = self.line.range(start..end);
         let lead = word.clone().take_while(|t| t.typed_as_sign()).count();
-        if start + lead == end {
-            return (end, end);
+        let tail = word.clone().rev().take_while(|t| t.typed_as_sign()).count();
+        let core: String = if lead + tail < end - start {
+            self.line.range(start + lead..end - tail).map(|t| t.char_in(t.typed)).collect()
+        } else {
+            word.map(|t| t.char_in(t.typed)).collect()
+        };
+        core.to_lowercase()
+    }
+
+    /// The readings of the word `start..end` (typed in one layout, shown
+    /// as typed) in the other layout: how many keys at its start and at
+    /// its end stay as typed, and the price of that. All flipped first;
+    /// then the signs typed at either end kept (`ghbdtn,` → `привет,`),
+    /// each run tried at every length, so `dct[,` keeps the comma alone
+    /// and gives `всех,`. Some key always flips.
+    fn readings(&self, start: usize, end: usize) -> Vec<(usize, usize, f32)> {
+        let len = end - start;
+        let word = self.line.range(start..end);
+        let lead = word.clone().take_while(|t| t.typed_as_sign()).count();
+        let tail = word.clone().rev().take_while(|t| t.typed_as_sign()).count();
+        // Keeping signs whose keys give a letter in the other layout costs
+        // more than keeping signs that are signs there too.
+        let price = |keys: std::ops::Range<usize>| {
+            let mut kept = self.line.range(start + keys.start..start + keys.end).peekable();
+            if kept.peek().is_none() {
+                0.0
+            } else if kept.any(|t| t.chars[1 - t.typed as usize].is_some_and(char::is_alphanumeric)) {
+                crate::lang::KEEP
+            } else {
+                crate::lang::KEEP_SIGN
+            }
+        };
+        let mut out = Vec::new();
+        for a in 0..=lead.min(MAX_KEPT) {
+            for b in 0..=tail.min(MAX_KEPT) {
+                if a + b < len {
+                    out.push((a, b, price(0..a) + price(len - b..len)));
+                }
+            }
         }
-        let tail = word.rev().take_while(|t| t.typed_as_sign()).count();
-        (start + lead, end - tail)
+        out
+    }
+
+    /// Which reading of the word `start..end`, typed in `layout`, to show
+    /// in the other one: the keys kept as typed at its start and its end.
+    /// For the gesture (`judge` `None`) the best word, else all flipped;
+    /// for the automatic switch `None` when the word is right as typed.
+    fn choose(
+        &self,
+        start: usize,
+        end: usize,
+        layout: u8,
+        judge: Option<Confidence>,
+    ) -> Option<(usize, usize)> {
+        let Some(langs) = self.config.langs else {
+            return judge.is_none().then_some((0, 0));
+        };
+        let other = 1 - layout;
+        let readings = self.readings(start, end);
+        let texts: Vec<(String, f32)> = readings
+            .iter()
+            .map(|&(lead, tail, price)| {
+                let text = self
+                    .line
+                    .range(start..end)
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let kept = i < lead || i >= end - start - tail;
+                        t.char_in(if kept { layout } else { other })
+                    })
+                    .collect();
+                (text, price)
+            })
+            .collect();
+        let typed: String = self.line.range(start..end).map(|t| t.char_in(layout)).collect();
+        match crate::lang::choose(&typed, langs[layout as usize], &texts, langs[other as usize], judge) {
+            Some(i) => Some((readings[i].0, readings[i].1)),
+            None if judge.is_none() => Some((0, 0)),
+            None => None,
+        }
     }
 
     /// The gesture: flip the last word to the other layout; a word flipped
@@ -645,32 +685,38 @@ impl Engine {
             .map(|p| run_len - trailing_signs - p);
         let start = run_start + last_sign.unwrap_or(0);
         let end = self.line.len() - trailing;
-        // With `signs_as_typed`, the signs at either end stay as typed.
-        let (first, last) = self.letters(start, end);
         let from = self.screen();
-        if first == last {
-            // Signs alone: nothing to flip, the layout alone.
-            for t in self.line.range_mut(start..end) {
-                t.shown = t.typed;
+        let word = self.line.range(start..end);
+        let layout = self.line[start].typed;
+        if word.clone().all(|t| t.typed == layout && t.shown == layout) {
+            // As typed, in one layout: the reading that makes a word, the
+            // signs typed by sight at its ends kept as they are.
+            let to = 1 - layout;
+            let (lead, tail) = self.choose(start, end, layout, None).unwrap_or((0, 0));
+            for (i, t) in self.line.iter_mut().enumerate().skip(start) {
+                let kept = i < start + lead || (end - tail..end).contains(&i);
+                t.shown = if kept { t.typed } else { to };
                 t.auto = false;
             }
             self.emit_difference(&from, verdict);
-            verdict.effects.push(Effect::ToggleLayout);
+            verdict.effects.push(Effect::SwitchLayout(to));
             return;
         }
-        // The letters are shown in one layout throughout (typed in one,
-        // flipped as a whole), so the last of them says where they stand.
-        let to = 1 - self.line[last - 1].shown;
+        // Flipped before (or typed partly in each layout): every key goes
+        // to the other layout than the last one flipped shows, so a word
+        // converted goes back as typed, and one typed on after the gesture
+        // flips as a whole.
+        let last = word
+            .clone()
+            .rev()
+            .find(|t| t.shown != t.typed)
+            .unwrap_or(&self.line[end - 1]);
+        let to = 1 - last.shown;
         // An automatic conversion put back by hand: the word was right as
         // typed, and is not to be converted again.
-        if self.line.range(first..last).all(|t| t.auto && t.typed == to) {
-            let as_typed: String = self
-                .line
-                .range(start..end)
-                .filter(|t| t.auto)
-                .map(|t| t.char_in(to))
-                .collect::<String>()
-                .to_lowercase();
+        let mut flipped = word.filter(|t| t.shown != t.typed).peekable();
+        if flipped.peek().is_some() && flipped.all(|t| t.auto && t.typed == to) {
+            let as_typed = self.core_as_typed(start, end);
             if !self.exceptions.contains(&as_typed) {
                 if self.exceptions.len() >= MAX_EXCEPTIONS {
                     self.exceptions.remove(0);
@@ -678,12 +724,8 @@ impl Engine {
                 self.exceptions.push(as_typed);
             }
         }
-        for (i, t) in self.line.iter_mut().enumerate().skip(start) {
-            t.shown = if (first..last).contains(&i) || i >= end {
-                to
-            } else {
-                t.typed
-            };
+        for t in self.line.iter_mut().skip(start) {
+            t.shown = to;
             t.auto = false;
         }
         self.emit_difference(&from, verdict);
@@ -726,32 +768,22 @@ impl Engine {
 mod tests {
     use super::*;
 
-    /// A made-up pair of layouts: layout 0 is Latin, layout 1 maps each
-    /// Latin letter to the Cyrillic letter on the same key (ЙЦУКЕН).
+    /// A made-up pair of layouts: layout 0 is Latin, layout 1 gives what
+    /// the same key gives in ЙЦУКЕН, plain and with Shift. A character
+    /// names the key that types it in the Latin layout, else in the
+    /// Cyrillic one.
     fn chars_of(c: char) -> [Option<char>; 2] {
-        const EN: &str = "qwertyuiop[]asdfghjkl;'zxcvbnm,./";
-        const RU: &str = "йцукенгшщзхъфывапролджэячсмитьбю.";
-        if c == ' ' {
-            return [Some(' '), Some(' ')];
+        const EN: &str = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./~QWERTYUIOP{}ASDFGHJKL:\"ZXCVBNM<>?@#$^&";
+        const RU: &str = "ёйцукенгшщзхъфывапролджэячсмитьбю.ЁЙЦУКЕНГШЩЗХЪФЫВАПРОЛДЖЭЯЧСМИТЬБЮ,\"№;:?";
+        let (en, ru): (Vec<char>, Vec<char>) = (EN.chars().collect(), RU.chars().collect());
+        if let Some(i) = en.iter().position(|&e| e == c) {
+            return [Some(c), Some(ru[i])];
         }
-        let lower = c.to_ascii_lowercase();
-        let Some(i) = EN.find(lower).or_else(|| {
-            RU.chars()
-                .position(|r| r == lower)
-                .and_then(|p| EN.chars().nth(p).map(|e| EN.find(e).unwrap()))
-        }) else {
-            // A digit, a sign: the same in both layouts.
-            return [Some(c), Some(c)];
-        };
-        let (e, r) = (EN.chars().nth(i).unwrap(), RU.chars().nth(i).unwrap());
-        if c.is_uppercase() {
-            [
-                Some(e.to_ascii_uppercase()),
-                Some(r.to_uppercase().next().unwrap()),
-            ]
-        } else {
-            [Some(e), Some(r)]
+        if let Some(i) = ru.iter().position(|&r| r == c) {
+            return [Some(en[i]), Some(c)];
         }
+        // A space, a digit, a sign on a key that gives it in both.
+        [Some(c), Some(c)]
     }
 
     struct Typer {
@@ -932,7 +964,7 @@ mod tests {
         for (typed, shown) in [
             ("/ghbdtn", "/привет"),
             ("(ghbdtn", "(привет"),
-            ("@user:ghbdtn", "@user:привет"),
+            ("@user/ghbdtn", "@user/привет"),
             ("v2/ghbdtn", "v2/привет"),
         ] {
             let mut t = Typer::new(Config::default());
@@ -957,43 +989,59 @@ mod tests {
         assert_eq!(t.engine.screen(), "..");
     }
 
-    fn signs_as_typed() -> Config {
+    /// The gesture with the languages of the pair known.
+    fn with_langs() -> Config {
         Config {
-            signs_as_typed: true,
+            langs: Some([Lang::En, Lang::Ru]),
             ..Config::default()
         }
     }
 
     #[test]
-    fn signs_at_the_ends_stay_as_typed_when_asked() {
-        // `'` and `[` are э and х in the other layout, but were typed as
-        // signs; a letter key inside the word still flips.
+    fn the_gesture_keeps_a_sign_typed_by_sight_when_that_makes_a_word() {
         for (typed, shown) in [
-            ("'ghbdtn'", "'привет'"),
-            ("([ghbdtn]", "([привет]"),
+            // The sign typed by sight, the letters blind.
+            ("ghbdtn,", "привет,"),
             ("ghbdtn.", "привет."),
-            ("ghbdtn/", "привет/"),
+            ("\"ghbdtn\"", "\"привет\""),
+            ("dct[,", "всех,"),
+            // Every key typed blind: the signs flip with the letters.
+            ("ghbdtn?", "привет,"),
+            ("ghbdtn/", "привет."),
+            // A letter on a sign's key.
+            (",snm", "быть"),
+            ("pyf.", "знаю"),
+            ("[jhjij", "хорошо"),
+            ("\"nj", "Это"),
             ("vj;tn", "может"),
-            ("word/'ghbdtn", "word/'привет"),
+            ("word/,snm", "word/быть"),
         ] {
-            let mut t = Typer::new(signs_as_typed());
+            let mut t = Typer::new(with_langs());
             t.type_text(typed);
             t.double_shift();
             assert_eq!(t.engine.screen(), shown, "{typed}");
+            // And back as typed.
             t.double_shift();
             assert_eq!(t.engine.screen(), typed, "{typed}");
         }
-        // Off, they flip with the word.
-        let mut t = Typer::new(Config::default());
-        t.type_text("'ghbdtn'");
+        // English typed in the Cyrillic layout, the comma by sight.
+        let mut t = Typer::new(with_langs());
+        t.layout = 1;
+        // The Cyrillic comma is on the key of `?`.
+        t.type_text("руддщ?");
+        assert_eq!(t.engine.screen(), "руддщ,");
         t.double_shift();
-        assert_eq!(t.engine.screen(), "эприветэ");
-        // Signs alone: the layout alone.
-        let mut t = Typer::new(signs_as_typed());
-        t.type_text("''");
-        let effects = t.double_shift();
-        assert_eq!(effects, vec![Effect::ToggleLayout]);
-        assert_eq!(t.engine.screen(), "''");
+        assert_eq!(t.engine.screen(), "hello,");
+        // Without the languages every key flips.
+        let mut t = Typer::new(Config::default());
+        t.type_text("ghbdtn,");
+        t.double_shift();
+        assert_eq!(t.engine.screen(), "приветб");
+        // Signs alone are no word: they flip.
+        let mut t = Typer::new(with_langs());
+        t.type_text("//");
+        t.double_shift();
+        assert_eq!(t.engine.screen(), "..");
     }
 
     #[test]
@@ -1259,11 +1307,8 @@ mod tests {
 
     fn auto_config() -> Config {
         Config {
-            auto: Some(Auto {
-                langs: [crate::lang::Lang::En, crate::lang::Lang::Ru],
-                confidence: crate::lang::Confidence::Normal,
-            }),
-            ..Config::default()
+            auto: Some(Confidence::Normal),
+            ..with_langs()
         }
     }
 
@@ -1321,22 +1366,49 @@ mod tests {
     }
 
     #[test]
-    fn the_automatic_switch_keeps_the_signs_at_the_ends_when_asked() {
-        let mut t = Typer::new(Config {
-            signs_as_typed: true,
-            ..auto_config()
-        });
-        let effects = t.type_text("'ghbdtn' ");
-        assert_eq!(replace(&effects), Some((8, "привет' ".to_owned())));
-        assert_eq!(t.engine.screen(), "'привет' ");
-        // Put back by the gesture, and remembered.
-        t.double_shift();
-        assert_eq!(t.engine.screen(), "'ghbdtn' ");
-        assert!(replace(&t.type_text("'ghbdtn' ")).is_none());
-        // A word whose first letter is on a sign's key is converted whole.
-        t.engine.reset();
-        t.type_text(",eltn ");
-        assert_eq!(t.engine.screen(), "будет ");
+    fn a_sign_after_a_word_does_not_make_it_wrong() {
+        // `here.` is no `рукую`, `then,` no `ерутб`.
+        let mut t = Typer::new(auto_config());
+        for word in ["here. ", "then, ", "little. ", "more, ", "it. ", "(hello) "] {
+            assert!(replace(&t.type_text(word)).is_none(), "{word}");
+        }
+        assert_eq!(t.engine.screen(), "here. then, little. more, it. (hello) ");
+        // Nor in the Cyrillic layout.
+        let mut t = Typer::new(auto_config());
+        t.layout = 1;
+        assert!(replace(&t.type_text("привет? как/ ")).is_none());
+    }
+
+    #[test]
+    fn the_automatic_switch_chooses_what_to_keep_of_the_signs() {
+        for (typed, shown) in [
+            // Typed blind, the signs with the letters.
+            ("ghbdtn? ", "привет, "),
+            ("ghbdtn/ ", "привет. "),
+            ("(ghbdtn) ", "(привет) "),
+            // The sign by sight.
+            ("ghbdtn, ", "привет, "),
+            // Letters on signs' keys.
+            (",eltn ", "будет "),
+            ("pyf. ", "знаю "),
+            ("[jhjij ", "хорошо "),
+            ("\"nj ", "Это "),
+        ] {
+            let mut t = Typer::new(auto_config());
+            let effects = t.type_text(typed);
+            assert!(effects.contains(&Effect::SwitchLayout(1)), "{typed}");
+            assert_eq!(t.engine.screen(), shown, "{typed}");
+            // Put back by the gesture, and remembered.
+            t.double_shift();
+            assert_eq!(t.engine.screen(), typed, "{typed}");
+            t.layout = 0;
+            assert!(replace(&t.type_text(typed)).is_none(), "{typed}");
+        }
+        // A path, an address: left alone.
+        let mut t = Typer::new(auto_config());
+        for word in ["c/ghbdtn ", "/ghbdtn ", "ghbdtn\\ ", "user@ghbdtn "] {
+            assert!(replace(&t.type_text(word)).is_none(), "{word}");
+        }
     }
 
     #[test]

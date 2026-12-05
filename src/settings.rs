@@ -152,9 +152,6 @@ pub struct Settings {
     pub auto_switch: bool,
     /// How sure the automatic switch must be.
     pub auto_confidence: crate::lang::Confidence,
-    /// Signs typed at either end of a word are not flipped with it
-    /// (`engine::Config::signs_as_typed`).
-    pub signs_as_typed: bool,
     /// Caps Lock switches the layout (Shift+Caps Lock is the real one).
     pub caps_lock_switch: bool,
     /// The badge near the caret.
@@ -196,7 +193,6 @@ impl Default for Settings {
             trigger: engine.trigger,
             auto_switch: false,
             auto_confidence: crate::lang::Confidence::Normal,
-            signs_as_typed: engine.signs_as_typed,
             caps_lock_switch: engine.caps_lock_switch,
             indicator: IndicatorMode::OnSwitch,
             indicator_ms: 700,
@@ -338,11 +334,8 @@ impl Settings {
     /// The machine's part of the settings; `langs` are the languages of
     /// the pair's layouts (the automatic switch needs both known).
     pub fn engine_config(&self, langs: [Option<crate::lang::Lang>; 2]) -> engine::Config {
-        let auto = match langs {
-            [Some(a), Some(b)] if self.auto_switch => Some(engine::Auto {
-                langs: [a, b],
-                confidence: self.auto_confidence,
-            }),
+        let langs = match langs {
+            [Some(a), Some(b)] => Some([a, b]),
             _ => None,
         };
         engine::Config {
@@ -350,8 +343,8 @@ impl Settings {
             caps_lock_switch: self.caps_lock_switch,
             tap_ms: self.tap_ms,
             gap_ms: self.gap_ms,
-            auto,
-            signs_as_typed: self.signs_as_typed,
+            langs,
+            auto: (langs.is_some() && self.auto_switch).then_some(self.auto_confidence),
         }
     }
 

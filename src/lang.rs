@@ -5,10 +5,14 @@
 //! a word. Each language has a table of letter trigrams with the cost of
 //! each (`-log10` of its probability, times 16, in a byte), built by
 //! `tools/make_ngrams.py` from a word frequency list and embedded here.
-//! A word's cost is the mean cost of its trigrams, the boundaries
-//! included; a word is taken for one typed in the wrong layout when its
-//! reading in the other layout costs much less and is plausible by
-//! itself. Pure, under tests with real words.
+//! A reading of a word's keys is scored as its letters (the sum of their
+//! trigrams' costs, the boundaries included) plus the signs before and
+//! after them, each at the price of how often a word stands by it: so
+//! `here.` reads as `here` and a period, not as no English word at all,
+//! and `ghbdtn,` read in Russian as `привет,` beats `приветб`. A word is
+//! taken for one typed in the wrong layout when a reading in the other
+//! layout costs much less and its letters are plausible by themselves.
+//! Pure, under tests with real words.
 
 /// A language the program has a table for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +73,103 @@ impl Lang {
             .sum();
         Some(total as f32 / (seq.len() - 2) as f32 / 16.0)
     }
+
+    /// A reading of a word's keys as a word of this language with signs
+    /// before and after it (`"привет,`); `None` when a sign stands inside
+    /// the letters, or at an end where words do not have it, or there
+    /// are no letters. `tools/make_ngrams.py` mirrors it (`score`).
+    pub fn score(self, reading: &str) -> Option<Score> {
+        let chars: Vec<char> = reading.chars().collect();
+        let first = chars.iter().position(|&c| self.index(c).is_some())?;
+        let last = chars.iter().rposition(|&c| self.index(c).is_some())? + 1;
+        let core = &chars[first..last];
+        let mut edges = 0.0;
+        for &c in &chars[..first] {
+            edges += lead_cost(c)?;
+        }
+        for &c in &chars[last..] {
+            edges += tail_cost(c)?;
+        }
+        // A capital inside a word in lower case (`приветЭ` for `ghbdtn"`).
+        if core[1..].iter().any(|c| c.is_uppercase()) && core.iter().any(|c| c.is_lowercase()) {
+            edges += INNER_CAPITAL;
+        }
+        let word: String = core.iter().collect();
+        let mean = self.cost(&word)?;
+        let trigrams = core.len() + 1;
+        Some(Score {
+            total: mean * trigrams as f32 + edges,
+            mean,
+            letters: core.len(),
+        })
+    }
 }
+
+/// A reading of a word's keys judged as a word of a language.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Score {
+    /// The letters' trigrams and the signs about them, `-log10`.
+    pub total: f32,
+    /// The letters' mean cost per trigram.
+    pub mean: f32,
+    /// How many letters.
+    pub letters: usize,
+}
+
+/// What a sign before a word costs: `-log10` of how often a word has it
+/// there; `None` for a sign no word stands after.
+fn lead_cost(c: char) -> Option<f32> {
+    Some(match c {
+        '"' | '«' => 2.0,
+        '(' => 2.3,
+        '\'' => 2.8,
+        _ => return None,
+    })
+}
+
+/// What a sign after a word costs, as [`lead_cost`].
+fn tail_cost(c: char) -> Option<f32> {
+    Some(match c {
+        ',' => 1.0,
+        '.' => 1.1,
+        '?' => 1.6,
+        '!' => 1.7,
+        ':' | '"' | '»' | '…' => 2.0,
+        ';' | ')' => 2.3,
+        '\'' => 2.6,
+        _ => return None,
+    })
+}
+
+/// A sign that may stand before a word.
+pub fn is_lead(c: char) -> bool {
+    lead_cost(c).is_some()
+}
+
+/// A sign that may stand after a word.
+pub fn is_tail(c: char) -> bool {
+    tail_cost(c).is_some()
+}
+
+/// The price of a capital inside a word in lower case.
+const INNER_CAPITAL: f32 = 3.0;
+/// The price of a reading that keeps a sign typed at an end of the word as
+/// it is while the letters are converted (`ghbdtn.` → `привет.`): the
+/// letters were typed blind, the sign by sight, which is less usual than
+/// all of them blind. Per end kept. Chosen with `tools/make_ngrams.py`
+/// between the words with ю or б on a sign's key at the end typed blind
+/// (`pyf.` → `знаю`, right for 95 % of them) and the words typed blind
+/// before a comma or a period typed by sight (`ghbdtn,` → `привет,`, 95 %;
+/// `ghbdtn.` → `привет.`, 60 %: `-ю` is a common ending, and the
+/// trigrams cannot tell `делаю` from `дела.`).
+pub const KEEP: f32 = 1.0;
+/// The same for a sign kept whose key gives a sign in the other layout
+/// too (`руддщ,`: `hello,` or `hello?`): either was meant, and how often
+/// words take each sign decides.
+pub const KEEP_SIGN: f32 = 0.25;
+/// Words with fewer letters are not converted by themselves: too little
+/// to go by (`of.`, `it,`).
+const MIN_LETTERS: usize = 3;
 
 /// How sure the automatic switch must be before it converts a word.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -92,12 +192,12 @@ impl Confidence {
     ];
 
     /// The least margin (the current reading's cost over the other's) and
-    /// the greatest cost the other reading may have, per trigram. Chosen
-    /// with `tools/make_ngrams.py`: on words the tables have not seen,
-    /// the bold pair catches 95 % (English) and 96 % (Russian) of the
-    /// words typed in the other layout and misfires on 0.04 % of the
-    /// words typed right; the cautious pair catches 68 % and 75 % with
-    /// no misfire.
+    /// the greatest cost the other reading's letters may have, per
+    /// trigram. Chosen with `tools/make_ngrams.py`: on words the tables
+    /// have not seen, alone or with a comma or a period after them, the
+    /// bold pair catches 94–99 % of the words typed in the other layout
+    /// and misfires on at most 0.1 % of the words typed right; the
+    /// cautious pair catches 67–99 % with no misfire.
     fn thresholds(self) -> (f32, f32) {
         match self {
             Confidence::Cautious => (2.0, 2.5),
@@ -107,30 +207,47 @@ impl Confidence {
     }
 }
 
-/// Whether a word on the screen, `current` as read in the layout it was
-/// typed in (a language `cur`), is one typed in the wrong layout: `other`
-/// is the same keys read in the other layout (a language `oth`). A word
-/// with a character outside its language's letters cannot be that
-/// language's word; one whose reading in the other layout has such a
-/// character is left alone.
-pub fn wrong_layout(
-    current: &str,
-    other: &str,
+/// Which reading of a word's keys in the other layout to show. `typed` is
+/// the word as it stands, read in the layout it was typed in (a language
+/// `cur`); `readings` are the same keys read in the other layout (a
+/// language `oth`), each with its price (signs kept as typed, [`KEEP`]).
+/// For the gesture (`judge` `None`) the best reading that is a word, if
+/// any. For the automatic switch the best one whose letters are plausible
+/// by themselves, and only when the word as typed costs more by the
+/// confidence's margin per trigram, or is no word of its language at all.
+/// `tools/make_ngrams.py` mirrors it (`decide`).
+pub fn choose(
+    typed: &str,
     cur: Lang,
+    readings: &[(String, f32)],
     oth: Lang,
-    confidence: Confidence,
-) -> bool {
-    let (margin, plausible) = confidence.thresholds();
-    let Some(other_cost) = oth.cost(other) else {
-        return false;
-    };
-    if other_cost > plausible {
-        return false;
+    judge: Option<Confidence>,
+) -> Option<usize> {
+    let limits = judge.map(Confidence::thresholds);
+    let mut best: Option<(usize, f32)> = None;
+    for (i, (text, price)) in readings.iter().enumerate() {
+        let Some(score) = oth.score(text) else {
+            continue;
+        };
+        if let Some((_, plausible)) = limits
+            && (score.letters < MIN_LETTERS || score.mean > plausible)
+        {
+            continue;
+        }
+        let cost = score.total + price;
+        if best.is_none_or(|(_, b)| cost < b) {
+            best = Some((i, cost));
+        }
     }
-    match cur.cost(current) {
+    let (i, cost) = best?;
+    let Some((margin, _)) = limits else {
+        return Some(i);
+    };
+    match cur.score(typed) {
         // Not a word of the current language at all.
-        None => true,
-        Some(current_cost) => current_cost - other_cost > margin,
+        None => Some(i),
+        Some(t) if t.total - cost > margin * (t.letters + 1) as f32 => Some(i),
+        Some(_) => None,
     }
 }
 
@@ -161,12 +278,76 @@ mod tests {
             .collect()
     }
 
+    fn wrong_layout(current: &str, other: &str, cur: Lang, oth: Lang, c: Confidence) -> bool {
+        choose(current, cur, &[(other.to_owned(), 0.0)], oth, Some(c)).is_some()
+    }
+
     fn wrong_in_en(word: &str, confidence: Confidence) -> bool {
         wrong_layout(word, &other_reading(word), Lang::En, Lang::Ru, confidence)
     }
 
     fn wrong_in_ru(word: &str, confidence: Confidence) -> bool {
         wrong_layout(word, &other_reading(word), Lang::Ru, Lang::En, confidence)
+    }
+
+    #[test]
+    fn a_sign_after_a_word_is_no_letter_of_it() {
+        // `here.` is `here` and a period, not a string with no English in
+        // it (read in Russian, `рукую` looks like a word).
+        for (typed, other) in [
+            ("here.", "рукую"),
+            ("then,", "ерутб"),
+            ("little.", "дшеедую"),
+            ("of.", "щаю"),
+            ("it.", "шею"),
+            ("more,", "ьщкуб"),
+        ] {
+            for c in Confidence::ALL {
+                assert!(!wrong_layout(typed, other, Lang::En, Lang::Ru, c), "{typed}");
+            }
+        }
+        // A Russian word typed blind with its sign is caught, the sign
+        // read in Russian too: `ghbdtn?` is `привет,`.
+        assert!(wrong_layout("ghbdtn?", "привет,", Lang::En, Lang::Ru, Confidence::Normal));
+        assert!(wrong_layout("ghbdtn/", "привет.", Lang::En, Lang::Ru, Confidence::Normal));
+        assert!(wrong_layout("руддщб", "hello,", Lang::Ru, Lang::En, Confidence::Normal));
+    }
+
+    #[test]
+    fn the_reading_that_makes_a_word_is_chosen() {
+        let pick = |typed: &str, readings: &[(&str, f32)]| {
+            let readings: Vec<(String, f32)> =
+                readings.iter().map(|&(s, p)| (s.to_owned(), p)).collect();
+            choose(typed, Lang::En, &readings, Lang::Ru, None).map(|i| readings[i].0.clone())
+        };
+        // The comma typed by sight, the letters blind.
+        assert_eq!(pick("ghbdtn,", &[("приветб", 0.0), ("привет,", KEEP)]).as_deref(), Some("привет,"));
+        // A letter on a sign's key.
+        assert_eq!(pick("pyf.", &[("знаю", 0.0), ("зна.", KEEP)]).as_deref(), Some("знаю"));
+        assert_eq!(pick(",snm", &[("быть", 0.0), (",ыть", KEEP)]).as_deref(), Some("быть"));
+        // A quote: a capital Э inside a word is no word.
+        assert_eq!(
+            pick("\"ghbdtn\"", &[("ЭприветЭ", 0.0), ("\"привет\"", 2.0 * KEEP)]).as_deref(),
+            Some("\"привет\"")
+        );
+        assert_eq!(pick("\"nj", &[("Это", 0.0), ("\"то", KEEP)]).as_deref(), Some("Это"));
+        // Signs alone are no word in any reading.
+        assert_eq!(pick("//", &[("..", 0.0)]), None);
+    }
+
+    #[test]
+    fn a_reading_is_letters_with_signs_about_them() {
+        let plain = Lang::Ru.score("привет").unwrap();
+        let comma = Lang::Ru.score("привет,").unwrap();
+        assert_eq!(plain.letters, 6);
+        assert!(comma.total > plain.total && comma.mean == plain.mean);
+        assert!(Lang::Ru.score("(привет)").is_some());
+        // Not a word's sign there, or a sign inside.
+        assert!(Lang::Ru.score("привет/").is_none());
+        assert!(Lang::Ru.score("при.вет").is_none());
+        assert!(Lang::Ru.score(".,").is_none());
+        // The apostrophe is an English letter.
+        assert_eq!(Lang::En.score("don't").unwrap().letters, 5);
     }
 
     #[test]
