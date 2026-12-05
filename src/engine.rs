@@ -39,6 +39,7 @@ pub mod vk {
     pub const DOWN: u16 = 0x28;
     pub const INSERT: u16 = 0x2D;
     pub const DELETE: u16 = 0x2E;
+    pub const Z: u16 = 0x5A;
     pub const LWIN: u16 = 0x5B;
     pub const RWIN: u16 = 0x5C;
     pub const NUMLOCK: u16 = 0x90;
@@ -117,9 +118,43 @@ const MAX_KEPT: usize = 3;
 /// At most this many short words before a word converted are converted
 /// with it (`z yt pyfk` → `я не знал`).
 const MAX_COMPANIONS: usize = 3;
-/// Words the user put back after an automatic conversion are not
-/// converted again; this many are remembered (in memory only).
-const MAX_EXCEPTIONS: usize = 1000;
+/// This many lessons and endings are remembered (in memory only), the
+/// oldest forgotten first.
+const MAX_LESSONS: usize = 1000;
+
+/// What the user has shown about a word (its letters as typed, without the
+/// signs at its ends, in lower case). Kept in memory only, for this run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lesson {
+    /// Right as typed: an automatic conversion of it was put back (the
+    /// gesture, Ctrl+Z right after it). Not converted by itself again.
+    Leave,
+    /// Typed in the wrong layout: the gesture converted it after the
+    /// automatic switch had left it. Converted by itself from now on.
+    Convert,
+}
+
+/// A conversion just made, watched for its correction: Ctrl+Z right after
+/// an automatic one, or Backspace over the word's last key and another key
+/// typed in its place (a sign for the letter its key gave, `делаю` →
+/// `дела.`, or a letter for the sign kept).
+#[derive(Clone, Debug)]
+struct Watch {
+    /// The word's keys.
+    start: usize,
+    end: usize,
+    /// The word as typed, signs included, in lower case: what an ending
+    /// is remembered by.
+    word: String,
+    /// Its letters as typed: what a lesson is remembered by.
+    core: String,
+    /// The keys kept as typed at its end.
+    tail: usize,
+    /// Converted by the automatic switch.
+    auto: bool,
+    /// The word's last key, once Backspace has taken it.
+    popped: Option<Typed>,
+}
 
 /// A key as the hook saw it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,9 +271,13 @@ pub struct Engine {
     first_tap_up: Option<(u16, u64)>,
     /// The automatic switch holds off: a password field, a terminal.
     auto_blocked: bool,
-    /// Words (as typed, lower case) the user put back after an automatic
-    /// conversion: not converted again.
-    exceptions: Vec<String>,
+    /// What the user has shown about words, by their letters as typed.
+    lessons: Vec<(String, Lesson)>,
+    /// How many keys to keep as typed at the end of a word (as typed,
+    /// signs included), where the user corrected the conversion's end.
+    endings: Vec<(String, usize)>,
+    /// The conversion just made, watched for its correction.
+    watch: Option<Watch>,
 }
 
 impl Default for Engine {
@@ -257,8 +296,33 @@ impl Engine {
             tap: None,
             first_tap_up: None,
             auto_blocked: false,
-            exceptions: Vec::new(),
+            lessons: Vec::new(),
+            endings: Vec::new(),
+            watch: None,
         }
+    }
+
+    /// What the user has shown about the word with these letters.
+    fn lesson(&self, core: &str) -> Option<Lesson> {
+        self.lessons.iter().find(|(w, _)| w == core).map(|&(_, l)| l)
+    }
+
+    /// Remember a lesson, in place of an earlier one about the word.
+    fn learn(&mut self, core: String, lesson: Lesson) {
+        self.lessons.retain(|(w, _)| *w != core);
+        if self.lessons.len() >= MAX_LESSONS {
+            self.lessons.remove(0);
+        }
+        self.lessons.push((core, lesson));
+    }
+
+    /// Remember how many keys to keep at the end of the word.
+    fn learn_ending(&mut self, word: String, tail: usize) {
+        self.endings.retain(|(w, _)| *w != word);
+        if self.endings.len() >= MAX_LESSONS {
+            self.endings.remove(0);
+        }
+        self.endings.push((word, tail));
     }
 
     /// The automatic switch holds off while this is set (a password
@@ -297,6 +361,7 @@ impl Engine {
         self.line.clear();
         self.tap = None;
         self.first_tap_up = None;
+        self.watch = None;
     }
 
     /// What is on the screen since the last reset, as the machine sees it.
@@ -454,6 +519,16 @@ impl Engine {
             return;
         }
         if self.ctrl_held() {
+            // Ctrl+Z right after an automatic conversion takes it back:
+            // the word was right as typed.
+            if key.vk == vk::Z
+                && let Some(w) = self.watch.take()
+                && w.auto
+                && w.popped.is_none()
+            {
+                self.learn(w.core, Lesson::Leave);
+            }
+            self.watch = None;
             if key.vk == vk::BACK {
                 // Ctrl+Backspace deletes the word before the caret.
                 while self.line.back().is_some_and(Typed::is_space) {
@@ -469,7 +544,17 @@ impl Engine {
         }
         match key.vk {
             vk::BACK => {
-                self.line.pop_back();
+                let popped = self.line.pop_back();
+                // Backspace over the spaces after a conversion, then its
+                // last key, is the start of a correction; any further is not.
+                if let Some(w) = &mut self.watch {
+                    let len = self.line.len();
+                    if len + 1 == w.end && w.popped.is_none() {
+                        w.popped = popped;
+                    } else if len < w.end {
+                        self.watch = None;
+                    }
+                }
                 return;
             }
             vk::RETURN
@@ -498,6 +583,12 @@ impl Engine {
             // A function key, a dead key: the screen is no longer known.
             self.reset();
             return;
+        }
+        if let Some(w) = self.watch.take()
+            && let Some(popped) = w.popped
+            && self.line.len() + 1 == w.end
+        {
+            self.correct_ending(&w, popped, key.chars[layout as usize].unwrap_or(' '));
         }
         if self.line.len() >= MAX_LINE {
             self.line.pop_front();
@@ -537,11 +628,15 @@ impl Engine {
         if start == end || !self.untouched(start, end, layout) {
             return;
         }
-        // Letters put back once are left alone whatever signs stand by.
-        if self.exceptions.contains(&self.core_as_typed(start, end)) {
-            return;
-        }
-        let Some((lead, tail)) = self.choose(start, end, layout, Judge::Auto(confidence)) else {
+        // Letters put back once are left alone whatever signs stand by;
+        // those converted by hand after this switch left them are converted.
+        let core = self.core_as_typed(start, end);
+        let judge = match self.lesson(&core) {
+            Some(Lesson::Leave) => return,
+            Some(Lesson::Convert) => Judge::Gesture,
+            None => Judge::Auto(confidence),
+        };
+        let Some((lead, tail)) = self.choose(start, end, layout, judge) else {
             return;
         };
         let from = self.screen();
@@ -553,6 +648,48 @@ impl Engine {
         self.flip_companions(start, layout, true);
         self.emit_difference(&from, verdict);
         verdict.effects.push(Effect::SwitchLayout(other));
+        self.watch = Some(self.watch_for(start, end, tail, true));
+    }
+
+    /// A watch over the conversion of the word `start..end` just made.
+    fn watch_for(&self, start: usize, end: usize, tail: usize, auto: bool) -> Watch {
+        Watch {
+            start,
+            end,
+            word: self.as_typed(start, end),
+            core: self.core_as_typed(start, end),
+            tail,
+            auto,
+            popped: None,
+        }
+    }
+
+    /// The word `start..end` as typed, signs included, in lower case.
+    fn as_typed(&self, start: usize, end: usize) -> String {
+        let word: String = self.line.range(start..end).map(|t| t.char_in(t.typed)).collect();
+        word.to_lowercase()
+    }
+
+    /// The last key of the word converted (`popped`, taken by Backspace)
+    /// was replaced by a key giving `typed`: a sign for the letter a sign's
+    /// key gave (`ltkf.` → `делаю`, corrected to `дела.`), the end is to be
+    /// kept as typed one key more next time; a letter for a sign kept
+    /// (`pyf.` → `зна.`, corrected to `знаю`), one key less.
+    fn correct_ending(&mut self, watch: &Watch, popped: Typed, typed: char) {
+        if !popped.typed_as_sign() {
+            return;
+        }
+        let is_sign = !typed.is_alphanumeric() && !typed.is_whitespace();
+        let tail = if popped.shown != popped.typed && is_sign {
+            watch.tail + 1
+        } else if popped.shown == popped.typed && typed.is_alphanumeric() && watch.tail > 0 {
+            watch.tail - 1
+        } else {
+            return;
+        };
+        if tail < watch.end - watch.start {
+            self.learn_ending(watch.word.clone(), tail);
+        }
     }
 
     /// The word `start..end` may be judged by the automatic switch: typed
@@ -609,7 +746,7 @@ impl Engine {
             let core = self.core_as_typed(s, e);
             if !self.untouched(s, e, layout)
                 || core.chars().count() >= crate::lang::MIN_LETTERS
-                || self.exceptions.contains(&core)
+                || self.lesson(&core) == Some(Lesson::Leave)
             {
                 return;
             }
@@ -646,7 +783,7 @@ impl Engine {
     }
 
     /// The letters of the word `start..end` as typed, without the signs
-    /// typed at its ends, in lower case: what an exception is kept as.
+    /// typed at its ends, in lower case: what a lesson is kept by.
     fn core_as_typed(&self, start: usize, end: usize) -> String {
         let word = self.line.range(start..end);
         let lead = word.clone().take_while(|t| t.typed_as_sign()).count();
@@ -719,10 +856,22 @@ impl Engine {
             })
             .collect();
         let typed: String = self.line.range(start..end).map(|t| t.char_in(layout)).collect();
-        match crate::lang::choose(&typed, langs[layout as usize], &texts, langs[other as usize], judge) {
-            Some(i) => Some((readings[i].0, readings[i].1)),
-            None if judge == Judge::Gesture => Some((0, 0)),
-            None => None,
+        let (lead, tail) =
+            match crate::lang::choose(&typed, langs[layout as usize], &texts, langs[other as usize], judge) {
+                Some(i) => (readings[i].0, readings[i].1),
+                None if judge == Judge::Gesture => (0, 0),
+                None => return None,
+            };
+        // An end the user corrected before is kept as corrected.
+        let word = typed.to_lowercase();
+        let learned = self.endings.iter().find(|(w, _)| *w == word).map(|&(_, t)| t);
+        match learned {
+            Some(t) if judge != Judge::Companion => readings
+                .iter()
+                .find(|r| r.1 == t && (r.0 == lead || r.0 == 0))
+                .map(|r| (r.0, r.1))
+                .or(Some((lead, tail))),
+            _ => Some((lead, tail)),
         }
     }
 
@@ -777,6 +926,13 @@ impl Engine {
             self.flip_companions(start, layout, false);
             self.emit_difference(&from, verdict);
             verdict.effects.push(Effect::SwitchLayout(to));
+            // A word long enough for the automatic switch to judge, which
+            // it left (or would have): converted by itself from now on.
+            let core = self.core_as_typed(start, end);
+            if !self.auto_blocked && core.chars().count() >= crate::lang::MIN_LETTERS {
+                self.learn(core, Lesson::Convert);
+            }
+            self.watch = Some(self.watch_for(start, end, tail, false));
             return;
         }
         // Flipped before (or typed partly in each layout): every key goes
@@ -790,17 +946,22 @@ impl Engine {
             .unwrap_or(&self.line[end - 1]);
         let to = 1 - last.shown;
         // An automatic conversion put back by hand: the word was right as
-        // typed, and is not to be converted again.
-        let mut flipped = word.filter(|t| t.shown != t.typed).peekable();
-        if flipped.peek().is_some() && flipped.all(|t| t.auto && t.typed == to) {
-            let as_typed = self.core_as_typed(start, end);
-            if !self.exceptions.contains(&as_typed) {
-                if self.exceptions.len() >= MAX_EXCEPTIONS {
-                    self.exceptions.remove(0);
-                }
-                self.exceptions.push(as_typed);
+        // typed, and is not to be converted again. One by the gesture put
+        // back: it was a slip, and what it taught is forgotten.
+        let (any, back, auto) = word
+            .filter(|t| t.shown != t.typed)
+            .fold((false, true, true), |(_, back, auto), t| {
+                (true, back && t.typed == to, auto && t.auto)
+            });
+        if any && back {
+            let core = self.core_as_typed(start, end);
+            if auto {
+                self.learn(core, Lesson::Leave);
+            } else if self.lesson(&core) == Some(Lesson::Convert) {
+                self.lessons.retain(|(w, _)| *w != core);
             }
         }
+        self.watch = None;
         for t in self.line.iter_mut().skip(start) {
             t.shown = to;
             t.auto = false;
@@ -1438,7 +1599,7 @@ mod tests {
         let effects = t.double_shift();
         assert_eq!(replace(&effects), Some((7, "ghbdtn ".to_owned())));
         assert!(effects.contains(&Effect::SwitchLayout(0)));
-        // The word is now an exception: typed again, it stays.
+        // The word is now one to leave: typed again, it stays.
         t.layout = 0;
         assert!(replace(&t.type_text("Ghbdtn ")).is_none());
         // Another word is still converted.
@@ -1556,5 +1717,119 @@ mod tests {
         assert_eq!(t.engine.screen(), "руддщ");
         t.layout = 1;
         assert!(replace(&t.type_text(" ")).is_none());
+    }
+
+    /// Press `vk` with Ctrl held.
+    fn with_ctrl(t: &mut Typer, vk: u16) {
+        let layout = Some(t.layout);
+        let ctrl = |down, time| Key {
+            vk: vk::LCONTROL,
+            down,
+            time,
+            chars: [None, None],
+            layout,
+        };
+        t.engine.key(ctrl(true, t.time));
+        t.press(vk, 20);
+        t.engine.key(ctrl(false, t.time));
+    }
+
+    #[test]
+    fn a_word_converted_by_hand_is_converted_by_itself_next_time() {
+        let mut t = Typer::new(auto_config());
+        // `тут` typed blind: too close to English for the automatic switch.
+        assert!(replace(&t.type_text("nen ")).is_none());
+        t.double_shift();
+        assert_eq!(t.engine.screen(), "тут ");
+        t.layout = 0;
+        let effects = t.type_text("nen ");
+        assert!(effects.contains(&Effect::SwitchLayout(1)));
+        assert_eq!(t.engine.screen(), "тут тут ");
+        // Put back, it is a word to leave alone again.
+        t.double_shift();
+        assert!(replace(&t.type_text("nen ")).is_none());
+        // A slip of the gesture taken back at once teaches nothing.
+        let mut t = Typer::new(auto_config());
+        t.type_text("here");
+        t.double_shift();
+        t.double_shift();
+        assert_eq!(t.engine.screen(), "here");
+        assert!(replace(&t.type_text(" here ")).is_none());
+        // Nor does one in a password field.
+        let mut t = Typer::new(auto_config());
+        t.engine.set_auto_blocked(true);
+        t.type_text("nen");
+        t.double_shift();
+        t.engine.set_auto_blocked(false);
+        assert!(replace(&t.type_text(" nen ")).is_none());
+    }
+
+    #[test]
+    fn ctrl_z_right_after_an_automatic_conversion_leaves_the_word_alone() {
+        let mut t = Typer::new(auto_config());
+        t.type_text("ghbdtn ");
+        assert_eq!(t.engine.screen(), "привет ");
+        with_ctrl(&mut t, vk::Z);
+        assert!(replace(&t.type_text("ghbdtn ")).is_none());
+        // Not once something else was typed.
+        let mut t = Typer::new(auto_config());
+        t.type_text("ghbdtn ");
+        t.layout = 1;
+        t.type_text("rfr");
+        with_ctrl(&mut t, vk::Z);
+        t.layout = 0;
+        assert!(replace(&t.type_text("ghbdtn ")).is_some());
+    }
+
+    #[test]
+    fn an_end_corrected_by_hand_is_converted_so_next_time() {
+        let mut t = Typer::new(auto_config());
+        t.type_text("ltkf. ");
+        assert_eq!(t.engine.screen(), "делаю ");
+        // `дела.` was meant: the space and `ю` erased, a period typed.
+        t.press(vk::BACK, 20);
+        t.press(vk::BACK, 20);
+        t.layout = 1;
+        t.type_text("/ ");
+        assert_eq!(t.engine.screen(), "дела. ");
+        t.layout = 0;
+        t.type_text("ltkf. ");
+        assert_eq!(t.engine.screen(), "дела. дела. ");
+        // And the other way: a sign kept where the letter was meant.
+        let mut t = Typer::new(auto_config());
+        t.type_text("ghbdtn, ");
+        assert_eq!(t.engine.screen(), "привет, ");
+        t.press(vk::BACK, 20);
+        t.press(vk::BACK, 20);
+        t.layout = 1;
+        t.type_text(", ");
+        assert_eq!(t.engine.screen(), "приветб ");
+        t.layout = 0;
+        t.type_text("ghbdtn, ");
+        assert_eq!(t.engine.screen(), "приветб приветб ");
+        // Erased further than the last key: a word rewritten, no lesson.
+        let mut t = Typer::new(auto_config());
+        t.type_text("ltkf. ");
+        for _ in 0..3 {
+            t.press(vk::BACK, 20);
+        }
+        t.layout = 1;
+        t.type_text("/ ");
+        assert_eq!(t.engine.screen(), "дел. ");
+        t.layout = 0;
+        t.type_text("ltkf. ");
+        assert_eq!(t.engine.screen(), "дел. делаю ");
+        // After the gesture as well.
+        let mut t = Typer::new(with_langs());
+        t.type_text("ltkf.");
+        t.double_shift();
+        assert_eq!(t.engine.screen(), "делаю");
+        t.press(vk::BACK, 20);
+        t.layout = 1;
+        t.type_text("/ ");
+        t.layout = 0;
+        t.type_text("ltkf.");
+        t.double_shift();
+        assert_eq!(t.engine.screen(), "дела. дела.");
     }
 }
