@@ -14,7 +14,7 @@
 
 use std::collections::VecDeque;
 
-use crate::lang::{Confidence, Lang};
+use crate::lang::{Confidence, Judge, Lang};
 
 /// Virtual-key codes the machine knows by number.
 #[allow(dead_code)]
@@ -114,6 +114,9 @@ impl Default for Config {
 const NOT_A_WORD: &str = "/\\@:#&=%+_~^|<>{}()[]*$`\"";
 /// At most this many signs at each end of a word are tried as kept.
 const MAX_KEPT: usize = 3;
+/// At most this many short words before a word converted are converted
+/// with it (`z yt pyfk` → `я не знал`).
+const MAX_COMPANIONS: usize = 3;
 /// Words the user put back after an automatic conversion are not
 /// converted again; this many are remembered (in memory only).
 const MAX_EXCEPTIONS: usize = 1000;
@@ -169,6 +172,9 @@ struct Typed {
     /// Flipped by the automatic switch (so the gesture putting it back
     /// is a correction to remember).
     auto: bool,
+    /// Flipped with the word after it, as a short word before it (`vs`
+    /// before `ult`): put back with it.
+    companion: bool,
 }
 
 impl Typed {
@@ -501,6 +507,7 @@ impl Engine {
             typed: layout,
             shown: layout,
             auto: false,
+            companion: false,
         });
         if key.chars[layout as usize] == Some(' ') {
             self.auto_check(layout, verdict);
@@ -527,43 +534,115 @@ impl Engine {
             .take_while(|t| !t.is_space())
             .count();
         let start = end - word_len;
-        if start == end {
+        if start == end || !self.untouched(start, end, layout) {
             return;
-        }
-        // Typed in this layout as it stands, nothing flipped, every key
-        // with a character in the other layout too.
-        let word = self.line.range(start..end);
-        if word.clone().any(|t| {
-            t.typed != layout || t.shown != layout || t.auto || t.chars[other as usize].is_none()
-        }) {
-            return;
-        }
-        if word.clone().any(|t| t.char_in(layout).is_ascii_digit()) {
-            return;
-        }
-        // A path, an address, code; but a sign at an end that the other
-        // layout makes a word's sign was typed blind with it.
-        for (i, t) in word.enumerate() {
-            let o = t.char_in(other);
-            let edge = (i == 0 && crate::lang::is_lead(o)) || (i == word_len - 1 && crate::lang::is_tail(o));
-            if t.is_sign() && NOT_A_WORD.contains(t.char_in(layout)) && !edge {
-                return;
-            }
         }
         // Letters put back once are left alone whatever signs stand by.
         if self.exceptions.contains(&self.core_as_typed(start, end)) {
             return;
         }
-        let Some((lead, tail)) = self.choose(start, end, layout, Some(confidence)) else {
+        let Some((lead, tail)) = self.choose(start, end, layout, Judge::Auto(confidence)) else {
             return;
         };
         let from = self.screen();
         for t in self.line.range_mut(start + lead..end - tail) {
             t.shown = other;
             t.auto = true;
+            t.companion = false;
         }
+        self.flip_companions(start, layout, true);
         self.emit_difference(&from, verdict);
         verdict.effects.push(Effect::SwitchLayout(other));
+    }
+
+    /// The word `start..end` may be judged by the automatic switch: typed
+    /// in `layout` as it stands, nothing flipped, every key with a
+    /// character in the other layout too, no digit, no sign of a path, an
+    /// address or code (but a sign at an end that the other layout makes
+    /// a word's sign was typed blind with it).
+    fn untouched(&self, start: usize, end: usize, layout: u8) -> bool {
+        let other = 1 - layout;
+        let word = self.line.range(start..end);
+        if word.clone().any(|t| {
+            t.typed != layout
+                || t.shown != layout
+                || t.auto
+                || t.chars[other as usize].is_none()
+                || t.char_in(layout).is_ascii_digit()
+        }) {
+            return false;
+        }
+        word.enumerate().all(|(i, t)| {
+            let o = t.char_in(other);
+            let edge = (i == 0 && crate::lang::is_lead(o)) || (i == end - start - 1 && crate::lang::is_tail(o));
+            !(t.is_sign() && NOT_A_WORD.contains(t.char_in(layout))) || edge
+        })
+    }
+
+    /// The word just before `end` with spaces between: its keys, `None`
+    /// at the start of the line or when no space stands before `end`.
+    fn word_before(&self, end: usize) -> Option<(usize, usize)> {
+        let spaces = self.line.range(..end).rev().take_while(|t| t.is_space()).count();
+        if spaces == 0 {
+            return None;
+        }
+        let word_end = end - spaces;
+        let len = self.line.range(..word_end).rev().take_while(|t| !t.is_space()).count();
+        (len > 0).then_some((word_end - len, word_end))
+    }
+
+    /// The word at `start`, typed in `layout`, was flipped: the short words
+    /// just before it, typed in the same layout and too short to have been
+    /// judged alone (fewer than `lang::MIN_LETTERS` letters), are flipped
+    /// with it while they read as words of the list in the other layout
+    /// (`vs ult` → `мы где`), nearest first, `MAX_COMPANIONS` at most.
+    fn flip_companions(&mut self, start: usize, layout: u8, auto: bool) {
+        if self.config.langs.is_none() {
+            return;
+        }
+        let other = 1 - layout;
+        let mut end = start;
+        for _ in 0..MAX_COMPANIONS {
+            let Some((s, e)) = self.word_before(end) else {
+                return;
+            };
+            let core = self.core_as_typed(s, e);
+            if !self.untouched(s, e, layout)
+                || core.chars().count() >= crate::lang::MIN_LETTERS
+                || self.exceptions.contains(&core)
+            {
+                return;
+            }
+            let Some((lead, tail)) = self.choose(s, e, layout, Judge::Companion) else {
+                return;
+            };
+            for t in self.line.range_mut(s + lead..e - tail) {
+                t.shown = other;
+                t.auto = auto;
+                t.companion = true;
+            }
+            end = s;
+        }
+    }
+
+    /// The short words flipped with the word at `start` go back as typed
+    /// with it.
+    fn put_back_companions(&mut self, start: usize) {
+        let mut end = start;
+        for _ in 0..MAX_COMPANIONS {
+            let Some((s, e)) = self.word_before(end) else {
+                return;
+            };
+            if !self.line.range(s..e).any(|t| t.companion) {
+                return;
+            }
+            for t in self.line.range_mut(s..e) {
+                t.shown = t.typed;
+                t.auto = false;
+                t.companion = false;
+            }
+            end = s;
+        }
     }
 
     /// The letters of the word `start..end` as typed, without the signs
@@ -616,17 +695,11 @@ impl Engine {
 
     /// Which reading of the word `start..end`, typed in `layout`, to show
     /// in the other one: the keys kept as typed at its start and its end.
-    /// For the gesture (`judge` `None`) the best word, else all flipped;
-    /// for the automatic switch `None` when the word is right as typed.
-    fn choose(
-        &self,
-        start: usize,
-        end: usize,
-        layout: u8,
-        judge: Option<Confidence>,
-    ) -> Option<(usize, usize)> {
+    /// For the gesture the best word, else all flipped; for the automatic
+    /// switch and a companion `None` when the word is right as typed.
+    fn choose(&self, start: usize, end: usize, layout: u8, judge: Judge) -> Option<(usize, usize)> {
         let Some(langs) = self.config.langs else {
-            return judge.is_none().then_some((0, 0));
+            return (judge == Judge::Gesture).then_some((0, 0));
         };
         let other = 1 - layout;
         let readings = self.readings(start, end);
@@ -648,13 +721,14 @@ impl Engine {
         let typed: String = self.line.range(start..end).map(|t| t.char_in(layout)).collect();
         match crate::lang::choose(&typed, langs[layout as usize], &texts, langs[other as usize], judge) {
             Some(i) => Some((readings[i].0, readings[i].1)),
-            None if judge.is_none() => Some((0, 0)),
+            None if judge == Judge::Gesture => Some((0, 0)),
             None => None,
         }
     }
 
-    /// The gesture: flip the last word to the other layout; a word flipped
-    /// already goes back as typed.
+    /// The gesture: flip the last word to the other layout, and the short
+    /// words before it that were typed blind with it; a word flipped
+    /// already goes back as typed, and they with it.
     fn gesture(&mut self, verdict: &mut Verdict) {
         // The last word: the non-space keys before the trailing spaces.
         let trailing = self.line.iter().rev().take_while(|t| t.is_space()).count();
@@ -692,12 +766,15 @@ impl Engine {
             // As typed, in one layout: the reading that makes a word, the
             // signs typed by sight at its ends kept as they are.
             let to = 1 - layout;
-            let (lead, tail) = self.choose(start, end, layout, None).unwrap_or((0, 0));
+            let (lead, tail) = self.choose(start, end, layout, Judge::Gesture).unwrap_or((0, 0));
             for (i, t) in self.line.iter_mut().enumerate().skip(start) {
                 let kept = i < start + lead || (end - tail..end).contains(&i);
                 t.shown = if kept { t.typed } else { to };
                 t.auto = false;
+                t.companion = false;
             }
+            // Short words before it typed blind with it.
+            self.flip_companions(start, layout, false);
             self.emit_difference(&from, verdict);
             verdict.effects.push(Effect::SwitchLayout(to));
             return;
@@ -727,7 +804,9 @@ impl Engine {
         for t in self.line.iter_mut().skip(start) {
             t.shown = to;
             t.auto = false;
+            t.companion = false;
         }
+        self.put_back_companions(start);
         self.emit_difference(&from, verdict);
         verdict.effects.push(Effect::SwitchLayout(to));
     }
@@ -1411,6 +1490,62 @@ mod tests {
         for word in ["c/ghbdtn ", "/ghbdtn ", "ghbdtn\\ ", "user@ghbdtn "] {
             assert!(replace(&t.type_text(word)).is_none(), "{word}");
         }
+    }
+
+    #[test]
+    fn short_words_before_a_word_converted_go_with_it() {
+        for (typed, shown) in [
+            ("vs ult ", "мы где "),
+            ("z yt pyf. ", "я не знаю "),
+            ("f z pyfk ", "а я знал "),
+            // In the Cyrillic layout.
+            ("шы ше пщщв ", "is it good "),
+        ] {
+            let mut t = Typer::new(auto_config());
+            if typed.starts_with('ш') {
+                t.layout = 1;
+            }
+            let effects = t.type_text(typed);
+            assert_eq!(t.engine.screen(), shown, "{typed}");
+            assert_eq!(effects.iter().filter(|e| matches!(e, Effect::Replace { .. })).count(), 1, "{typed}");
+            // Put back with the word, and the word remembered.
+            t.double_shift();
+            assert_eq!(t.engine.screen(), typed, "{typed}");
+        }
+        // Short words typed right are left alone, and so is one that is no
+        // word in the other layout (`ok` reads `щл`).
+        let mut t = Typer::new(auto_config());
+        t.type_text("is it here ");
+        assert_eq!(t.engine.screen(), "is it here ");
+        let mut t = Typer::new(auto_config());
+        t.type_text("ok cgfcb,j ");
+        assert_eq!(t.engine.screen(), "ok спасибо ");
+        let mut t = Typer::new(auto_config());
+        t.type_text("a ghbdtn ");
+        assert_eq!(t.engine.screen(), "a привет ");
+        // A word before a sign, a word judged alone, or one already
+        // flipped, ends the walk.
+        let mut t = Typer::new(auto_config());
+        t.type_text("vs ntcn/ult ");
+        assert_eq!(t.engine.screen(), "vs ntcn/ult ");
+        let mut t = Typer::new(auto_config());
+        t.type_text("vs ghbdtn vs ult ");
+        assert_eq!(t.engine.screen(), "мы привет мы где ");
+    }
+
+    #[test]
+    fn the_gesture_takes_the_short_words_before_too() {
+        let mut t = Typer::new(with_langs());
+        t.type_text("vs ult");
+        t.double_shift();
+        assert_eq!(t.engine.screen(), "мы где");
+        t.double_shift();
+        assert_eq!(t.engine.screen(), "vs ult");
+        // Without the languages, the last word alone.
+        let mut t = Typer::new(Config::default());
+        t.type_text("vs ult");
+        t.double_shift();
+        assert_eq!(t.engine.screen(), "vs где");
     }
 
     #[test]

@@ -268,7 +268,14 @@ pub const KEEP: f32 = 1.0;
 pub const KEEP_SIGN: f32 = 0.25;
 /// Words with fewer letters are not converted by themselves: too little
 /// to go by (`of.`, `it,`).
-const MIN_LETTERS: usize = 3;
+pub const MIN_LETTERS: usize = 3;
+/// The share of the confidence's margin asked of a word that is not in the
+/// list when its reading in the other layout is (`ult`, `где`): the list
+/// knows the one, and the trigrams only guess at the other. Chosen with
+/// `tools/make_ngrams.py`: smaller, rare words typed right start to read
+/// as frequent ones of the other language (`here` as `руку` were `here`
+/// not in the list).
+const LISTED_MARGIN: f32 = 0.5;
 
 /// How sure the automatic switch must be before it converts a word.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -294,10 +301,10 @@ impl Confidence {
     /// the greatest cost the other reading's letters may have, per
     /// trigram. Chosen with `tools/make_ngrams.py`: on words the tables
     /// have not seen, alone or with a comma or a period after them, the
-    /// bold pair catches 97–99 % of the words of the list typed in the
+    /// bold pair catches 98–99 % of the words of the list typed in the
     /// other layout (94–99 % of those the list does not have) and misfires
     /// on none of the list's words typed right (at most 0.1 % of the
-    /// others); the cautious pair catches 82–99 % (67–99 %) with no
+    /// others); the cautious pair catches 97–99 % (67–99 %) with no
     /// misfire.
     fn thresholds(self) -> (f32, f32) {
         match self {
@@ -308,48 +315,65 @@ impl Confidence {
     }
 }
 
+/// What a word is judged for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Judge {
+    /// The gesture: the word is wrong, which reading is it?
+    Gesture,
+    /// The automatic switch, this sure.
+    Auto(Confidence),
+    /// A short word just before a word converted (`vs` before `ult`, which
+    /// becomes `где`): too short to be judged alone, it is converted with
+    /// the word when its reading in the other layout is a word of the list
+    /// costing less than the word as typed (`vs` → `мы`).
+    Companion,
+}
+
 /// Which reading of a word's keys in the other layout to show. `typed` is
 /// the word as it stands, read in the layout it was typed in (a language
 /// `cur`); `readings` are the same keys read in the other layout (a
 /// language `oth`), each with its price (signs kept as typed, [`KEEP`]).
-/// For the gesture (`judge` `None`) the best reading that is a word, if
-/// any. For the automatic switch the best one whose letters are plausible
-/// by themselves, and only when the word as typed costs more by the
-/// confidence's margin per trigram, or is no word of its language at all.
-/// `tools/make_ngrams.py` mirrors it (`decide`).
-pub fn choose(
-    typed: &str,
-    cur: Lang,
-    readings: &[(String, f32)],
-    oth: Lang,
-    judge: Option<Confidence>,
-) -> Option<usize> {
-    let limits = judge.map(Confidence::thresholds);
-    let mut best: Option<(usize, f32)> = None;
+/// For the gesture the best reading that is a word, if any. For the
+/// automatic switch the best one whose letters are plausible by
+/// themselves, and only when the word as typed costs more by the
+/// confidence's margin per trigram (`LISTED_MARGIN` of it when the reading
+/// is a word of the list and the word as typed is not), or is no word of
+/// its language at all.
+/// For a companion the best word of the list, when it costs less than the
+/// word as typed. `tools/make_ngrams.py` mirrors it (`decide`,
+/// `companion`).
+pub fn choose(typed: &str, cur: Lang, readings: &[(String, f32)], oth: Lang, judge: Judge) -> Option<usize> {
+    let mut best: Option<(usize, f32, bool)> = None;
     for (i, (text, price)) in readings.iter().enumerate() {
         let Some(score) = oth.score(text) else {
             continue;
         };
-        // A word of the list is plausible whatever its trigrams.
-        if let Some((_, plausible)) = limits
-            && (score.letters < MIN_LETTERS || (score.mean > plausible && !score.listed))
-        {
-            continue;
-        }
+        let fit = match judge {
+            Judge::Gesture => true,
+            // A word of the list is plausible whatever its trigrams.
+            Judge::Auto(confidence) => {
+                let (_, plausible) = confidence.thresholds();
+                score.letters >= MIN_LETTERS && (score.mean <= plausible || score.listed)
+            }
+            Judge::Companion => score.listed,
+        };
         let cost = score.total + price;
-        if best.is_none_or(|(_, b)| cost < b) {
-            best = Some((i, cost));
+        if fit && best.is_none_or(|(_, b, _)| cost < b) {
+            best = Some((i, cost, score.listed));
         }
     }
-    let (i, cost) = best?;
-    let Some((margin, _)) = limits else {
-        return Some(i);
-    };
-    match cur.score(typed) {
-        // Not a word of the current language at all.
-        None => Some(i),
-        Some(t) if t.total - cost > margin * (t.letters + 1) as f32 => Some(i),
-        Some(_) => None,
+    let (i, cost, listed) = best?;
+    let typed = cur.score(typed);
+    match (judge, typed) {
+        (Judge::Gesture, _) | (_, None) => Some(i),
+        (Judge::Auto(confidence), Some(t)) => {
+            let (mut margin, _) = confidence.thresholds();
+            if listed && !t.listed {
+                margin *= LISTED_MARGIN;
+            }
+            (t.total - cost > margin * (t.letters + 1) as f32).then_some(i)
+        }
+        (Judge::Companion, Some(t)) => (cost < t.total).then_some(i),
     }
 }
 
@@ -381,7 +405,7 @@ mod tests {
     }
 
     fn wrong_layout(current: &str, other: &str, cur: Lang, oth: Lang, c: Confidence) -> bool {
-        choose(current, cur, &[(other.to_owned(), 0.0)], oth, Some(c)).is_some()
+        choose(current, cur, &[(other.to_owned(), 0.0)], oth, Judge::Auto(c)).is_some()
     }
 
     fn wrong_in_en(word: &str, confidence: Confidence) -> bool {
@@ -420,7 +444,7 @@ mod tests {
         let pick = |typed: &str, readings: &[(&str, f32)]| {
             let readings: Vec<(String, f32)> =
                 readings.iter().map(|&(s, p)| (s.to_owned(), p)).collect();
-            choose(typed, Lang::En, &readings, Lang::Ru, None).map(|i| readings[i].0.clone())
+            choose(typed, Lang::En, &readings, Lang::Ru, Judge::Gesture).map(|i| readings[i].0.clone())
         };
         // The comma typed by sight, the letters blind.
         assert_eq!(pick("ghbdtn,", &[("приветб", 0.0), ("привет,", KEEP)]).as_deref(), Some("привет,"));
@@ -463,7 +487,7 @@ mod tests {
         let pick = |typed: &str, readings: &[(&str, f32)]| {
             let readings: Vec<(String, f32)> =
                 readings.iter().map(|&(s, p)| (s.to_owned(), p)).collect();
-            choose(typed, Lang::En, &readings, Lang::Ru, None).map(|i| readings[i].0.clone())
+            choose(typed, Lang::En, &readings, Lang::Ru, Judge::Gesture).map(|i| readings[i].0.clone())
         };
         assert_eq!(pick("ltkf.", &[("делаю", 0.0), ("дела.", KEEP)]).as_deref(), Some("делаю"));
         assert_eq!(pick("ghbdtn.", &[("приветю", 0.0), ("привет.", KEEP)]).as_deref(), Some("привет."));

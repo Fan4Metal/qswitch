@@ -69,6 +69,9 @@ MIN_LETTERS = 3
 # says, any other what the trigrams say, plus -log10(1 - LIST_SHARE).
 MIN_COUNT = 3
 LIST_SHARE = 0.9
+# The share of the margin asked of a word not in the list whose reading in
+# the other layout is in it (`lang::LISTED_MARGIN`).
+LISTED_MARGIN = 0.5
 # Words per block of the packed list: the first in full, the others as
 # the length shared with the word before and the rest.
 BLOCK = 32
@@ -286,14 +289,52 @@ def decide(models, keys, cur, margin, cap, auto):
         if auto and (sc[2] < MIN_LETTERS or (sc[1] > cap and not sc[3])):
             continue
         if best is None or sc[0] + price < best[0]:
-            best = (sc[0] + price, s)
+            best = (sc[0] + price, s, sc[3])
     if not auto:
         return best[1] if best else "".join(o for _, o in keys)
     if best is None:
         return None
+    if best[2] and typed is not None and not typed[3]:
+        margin *= LISTED_MARGIN
     if typed is None or typed[0] - best[0] > margin * (typed[2] + 1):
         return best[1]
     return None
+
+
+def companion(models, keys, cur):
+    """A short word before a word converted, typed in `cur`'s layout: the
+    best reading in the other layout that is a word of the list, if it
+    costs less than the word as typed (`lang::choose`, `Judge::Companion`)."""
+    oth = OTHER[cur]
+    typed = score(models[cur], cur, "".join(t for t, _ in keys))
+    best = None
+    for s, price in readings(keys):
+        sc = score(models[oth], oth, s)
+        if sc is None or not sc[3]:
+            continue
+        if best is None or sc[0] + price < best[0]:
+            best = (sc[0] + price, s)
+    if best is None:
+        return None
+    if typed is None or best[0] < typed[0]:
+        return best[1]
+    return None
+
+
+def calibrate_short(models, words):
+    """Words of fewer than MIN_LETTERS letters, which are not judged alone:
+    typed blind before a word converted, how many are converted with it;
+    typed right (a word of the other language follows, typed blind), how
+    many are converted all the same."""
+    print("\nshort words before a word converted; per word / weighted by count")
+    for lang in ("en", "ru"):
+        oth = OTHER[lang]
+        to_oth = TO_LAYOUT[oth]
+        short = [(w, c) for w, c in words[lang][:20000] if len(w) < MIN_LETTERS]
+        total = sum(c for _, c in short)
+        blind = [(c, companion(models, [(to_oth.get(ch, ch), ch) for ch in w], oth) == w) for w, c in short]
+        right = [(c, companion(models, [(ch, to_oth.get(ch, ch)) for ch in w], lang) is not None) for w, c in short]
+        print(f"  {lang} ({len(short)}): typed blind, caught {rate(blind, total)}; typed right, converted {rate(right, total)}")
 
 
 def calibrate(models, words):
@@ -366,6 +407,10 @@ def main():
     print()
     print("calibration on every tenth word, with tables built without them; the words in the list")
     calibrate({lang: (tables[lang], costs[lang]) for lang in ALPHABETS}, held_out)
+    # Short words are few and the most frequent of all: all of them, with
+    # the tables and the list as built.
+    full = {lang: (build(lang, words[lang]), costs[lang]) for lang in ALPHABETS}
+    calibrate_short(full, words)
     print()
     print("the same with the words not in the list (a word the list does not have)")
     for lang in ALPHABETS:
