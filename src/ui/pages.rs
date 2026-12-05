@@ -1,6 +1,7 @@
 //! The window's pages: Status (what the program sees and did, a field to
 //! try the gesture in), Settings (the gesture, the pair, the badge, the
-//! program's behaviour) and Programs (the rules per exe).
+//! program's behaviour), Programs (the rules per exe) and Learned (what
+//! the automatic switch has learned from corrections).
 
 use std::time::{Duration, Instant};
 
@@ -565,6 +566,128 @@ pub fn programs(app: &mut App, ui: &mut Ui) {
         "The list offers the programs that have a window now, the one that was in front before this window first.",
         "В списке программы, у которых сейчас есть окно; первой — та, что была впереди до этого окна."
     ));
+}
+
+pub fn learned(app: &mut App, ui: &mut Ui) {
+    use crate::engine::LessonKind;
+    ui.add_space(4.0);
+    ui.label(tr!(
+        "What the automatic switch has learned from corrections: a word put back after it converted it is left alone, a word converted with the gesture after it left it is converted by itself, an end corrected after a conversion is converted so.",
+        "Чему автоматическое переключение научилось на исправлениях: слово, возвращённое после его перевода, не трогается; слово, переведённое жестом после того, как оно его оставило, переводится само; конец слова, исправленный после перевода, переводится так же."
+    ));
+    ui.add_space(8.0);
+    ui.checkbox(
+        &mut app.settings.remember_learned,
+        tr!("Remember between runs", "Запоминать между запусками"),
+    );
+    let path = crate::learned::path()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    ui.weak(if app.settings.remember_learned {
+        tr!(
+            format!("Kept in {path}, encrypted for this Windows user: the file is of no use to anyone else, here or on another computer."),
+            format!("Хранится в {path}, зашифровано для этого пользователя Windows: другим файл бесполезен, здесь или на другом компьютере.")
+        )
+    } else {
+        tr!(
+            "Off: kept in memory only, forgotten when the program ends.",
+            "Выключено: хранится только в памяти и забывается при выходе из программы."
+        )
+        .to_owned()
+    });
+    ui.add_space(8.0);
+    let count = app.lessons.len();
+    ui.horizontal(|ui| {
+        ui.label(tr!(format!("Words: {count}"), format!("Слов: {count}")));
+        ui.add_space(8.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut app.lessons_filter)
+                .hint_text(tr!("Find", "Найти"))
+                .desired_width(160.0),
+        );
+        ui.add_space(8.0);
+        ui.add_enabled_ui(count > 0, |ui| {
+            ui.menu_button(tr!("Forget all…", "Забыть всё…"), |ui| {
+                let text = tr!(
+                    format!("Forget all {count} words"),
+                    format!("Забыть все слова ({count})")
+                );
+                if ui.button(text).clicked() {
+                    crate::hook::forget_lesson(None);
+                    ui.close();
+                }
+            });
+        });
+    });
+    ui.add_space(6.0);
+    if count == 0 {
+        ui.label(tr!("Nothing yet.", "Пока ничего."));
+        return;
+    }
+    let filter = app.lessons_filter.trim().to_lowercase();
+    let mut forget = None;
+    egui::Grid::new("lessons")
+        .num_columns(4)
+        .spacing([16.0, 4.0])
+        .striped(true)
+        .show(ui, |ui| {
+            ui.weak(tr!("Typed", "Набрано"));
+            ui.weak(tr!("Conversion", "Перевод"));
+            ui.weak(tr!("Lesson", "Урок"));
+            ui.weak("");
+            ui.end_row();
+            // The newest first.
+            for lesson in app.lessons.iter().rev() {
+                if !filter.is_empty()
+                    && !lesson.word.contains(&filter)
+                    && !lesson.shown.contains(&filter)
+                {
+                    continue;
+                }
+                ui.label(&lesson.word);
+                ui.horizontal(|ui| {
+                    arrow(ui);
+                    if lesson.kind == LessonKind::Leave {
+                        ui.weak(&lesson.shown);
+                    } else {
+                        ui.label(&lesson.shown);
+                    }
+                });
+                ui.label(match lesson.kind {
+                    LessonKind::Leave => tr!("leave as typed", "не переводить"),
+                    LessonKind::Convert => tr!("convert", "переводить"),
+                    LessonKind::Ending(_) => tr!("the end of the word", "конец слова"),
+                })
+                .on_hover_text(match lesson.kind {
+                    LessonKind::Leave => tr!(
+                        "Put back after the automatic switch converted it: not converted by itself.",
+                        "Возвращено после автоматического перевода: само не переводится."
+                    ),
+                    LessonKind::Convert => tr!(
+                        "Converted with the gesture after the automatic switch left it: converted by itself.",
+                        "Переведено жестом после того, как автоматика его оставила: переводится само."
+                    ),
+                    LessonKind::Ending(_) => tr!(
+                        "The end corrected after a conversion: converted so, by the gesture as well.",
+                        "Конец исправлен после перевода: переводится так, и жестом тоже."
+                    ),
+                });
+                if crate::ui::icon_button(
+                    ui,
+                    crate::ui::icons::Icon::Delete,
+                    false,
+                    tr!("Forget", "Забыть"),
+                )
+                .clicked()
+                {
+                    forget = Some(lesson.clone());
+                }
+                ui.end_row();
+            }
+        });
+    if let Some(lesson) = forget {
+        crate::hook::forget_lesson(Some(lesson));
+    }
 }
 
 /// Whether a rule for the program `exe` (a path or a file name) is there.

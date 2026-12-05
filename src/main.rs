@@ -20,6 +20,7 @@ mod indicator;
 mod instance;
 mod lang;
 mod layout;
+mod learned;
 mod selection;
 mod settings;
 mod tray;

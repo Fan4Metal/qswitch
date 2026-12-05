@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Key, Modifiers, ThemePreference};
 
+use crate::engine::Lesson;
 use crate::hook::{self, Event};
 use crate::layout::{self, Hkl, Layout};
 use crate::settings::{RuleMode, Settings, ThemeSetting, WindowGeometry};
@@ -34,16 +35,19 @@ pub enum Page {
     Status,
     Settings,
     Programs,
+    /// What the automatic switch has learned from corrections.
+    Learned,
 }
 
 impl Page {
-    pub const ALL: [Page; 3] = [Page::Status, Page::Settings, Page::Programs];
+    pub const ALL: [Page; 4] = [Page::Status, Page::Settings, Page::Programs, Page::Learned];
 
     pub fn label(self) -> &'static str {
         match self {
             Page::Status => tr!("Status", "Состояние"),
             Page::Settings => tr!("Settings", "Настройки"),
             Page::Programs => tr!("Programs", "Программы"),
+            Page::Learned => tr!("Learned", "Выученное"),
         }
     }
 }
@@ -93,6 +97,10 @@ pub struct App {
     pub try_text: String,
     /// The trace file while tracing is on (Status page).
     trace: Option<std::io::BufWriter<std::fs::File>>,
+    /// What the automatic switch has learned, as the hook thread last said.
+    pub lessons: Vec<Lesson>,
+    /// The filter of the Learned page.
+    pub lessons_filter: String,
 }
 
 /// Frames the window paints, cloaked, before it is shown, and the longest
@@ -163,6 +171,17 @@ impl App {
         // Else the hook sees no key typed into this window (the "try
         // here" field).
         hook::release_raw_input();
+        // The lessons of earlier runs go to the hook thread before it runs.
+        let lessons = if settings.remember_learned {
+            crate::learned::load()
+        } else {
+            // Turned off by hand in the file: nothing is left behind.
+            if crate::learned::path().is_some_and(|p| p.exists()) {
+                crate::learned::remove_in_background();
+            }
+            Vec::new()
+        };
+        hook::load_lessons(lessons.clone());
         let events = hook::start(setup.clone(), cc.egui_ctx.clone());
         let tray = hwnd.and_then(Tray::new);
         if tray.is_none() {
@@ -194,6 +213,8 @@ impl App {
             running: None,
             try_text: String::new(),
             trace: None,
+            lessons,
+            lessons_filter: String::new(),
         };
         // QSWITCH_TRACE set: the trace from the first key (a check without
         // the window).
@@ -296,6 +317,12 @@ impl App {
                     self.conversions.truncate(MAX_CONVERSIONS);
                 }
                 Event::Hooks(ok) => self.hooks = Some(ok),
+                Event::Learned(lessons) => {
+                    if self.settings.remember_learned {
+                        crate::learned::save_in_background(lessons.clone());
+                    }
+                    self.lessons = lessons;
+                }
                 Event::Trace(line) => {
                     use std::io::Write;
                     if let Some(w) = &mut self.trace {
@@ -366,6 +393,9 @@ impl App {
         }
         self.saved = self.settings.clone();
         self.settings.save();
+        if self.settings.remember_learned {
+            crate::learned::save(&self.lessons);
+        }
     }
 
     /// The update's installer, downloaded and checked: started, and the
@@ -403,6 +433,13 @@ impl App {
         }
         if self.settings == self.saved {
             return;
+        }
+        if self.settings.remember_learned != self.saved.remember_learned {
+            if self.settings.remember_learned {
+                crate::learned::save_in_background(self.lessons.clone());
+            } else {
+                crate::learned::remove_in_background();
+            }
         }
         let pair = pair_of(&self.settings, &self.layouts);
         let setup = hook::Setup {
@@ -711,6 +748,7 @@ impl eframe::App for App {
                     Page::Status => crate::ui::pages::status(self, ui),
                     Page::Settings => crate::ui::pages::settings(self, ui),
                     Page::Programs => crate::ui::pages::programs(self, ui),
+                    Page::Learned => crate::ui::pages::learned(self, ui),
                 });
         });
         self.about.show(&ctx, &mut self.updates);

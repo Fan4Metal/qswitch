@@ -152,6 +152,10 @@ pub struct Settings {
     pub auto_switch: bool,
     /// How sure the automatic switch must be.
     pub auto_confidence: crate::lang::Confidence,
+    /// What the automatic switch learns from corrections is kept between
+    /// runs, encrypted for this Windows user (`learned.rs`); on by default,
+    /// off by default in a portable copy (a stick is easily lost).
+    pub remember_learned: bool,
     /// Caps Lock switches the layout (Shift+Caps Lock is the real one).
     pub caps_lock_switch: bool,
     /// The badge near the caret.
@@ -193,6 +197,7 @@ impl Default for Settings {
             trigger: engine.trigger,
             auto_switch: false,
             auto_confidence: crate::lang::Confidence::Normal,
+            remember_learned: !location().portable,
             caps_lock_switch: engine.caps_lock_switch,
             indicator: IndicatorMode::OnSwitch,
             indicator_ms: 700,

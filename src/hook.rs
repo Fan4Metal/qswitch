@@ -37,7 +37,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::caret::{Answer, Ask};
-use crate::engine::{Effect, Engine, Key};
+use crate::engine::{Effect, Engine, Key, Lesson};
 use crate::layout::{self, Hkl, Table};
 use crate::settings::{Rule, RuleMode, rule_for};
 
@@ -60,6 +60,18 @@ pub enum Event {
     /// A line of the trace (while [`set_trace`] is on): a key as the hook
     /// saw it and what the machine made of it, a job done, a window change.
     Trace(String),
+    /// What the automatic switch has learned from corrections, all of it,
+    /// after a change (a correction, [`forget_lesson`]).
+    Learned(Vec<Lesson>),
+}
+
+/// A change to the lessons asked by the UI.
+#[derive(Debug)]
+enum LessonOrder {
+    /// Read back from the file at start-up.
+    Load(Vec<Lesson>),
+    /// Forget one; all for `None`.
+    Forget(Option<Lesson>),
 }
 
 /// What the thread works with, from the settings.
@@ -91,6 +103,11 @@ const WM_PREVIEW: u32 = WM_APP + 5;
 /// password (`PASSWORD`).
 const WM_PASSWORD: u32 = WM_APP + 6;
 static PASSWORD: AtomicBool = AtomicBool::new(false);
+/// The UI changed the lessons (`LESSON_ORDERS`).
+const WM_LESSONS: u32 = WM_APP + 7;
+/// Taken by the thread on `WM_LESSONS`, and once at its start (an order
+/// given before the thread runs is not lost).
+static LESSON_ORDERS: Mutex<Vec<LessonOrder>> = Mutex::new(Vec::new());
 /// How often the layout is looked at (it changes by Alt+Shift too).
 const POLL_MS: u32 = 150;
 
@@ -236,6 +253,25 @@ pub fn preview_badge() {
     post(WM_PREVIEW);
 }
 
+/// The lessons saved in an earlier run, for the machine.
+pub fn load_lessons(lessons: Vec<Lesson>) {
+    order_lessons(LessonOrder::Load(lessons));
+}
+
+/// Forget a lesson, or all of them for `None`; the thread answers with
+/// [`Event::Learned`].
+pub fn forget_lesson(lesson: Option<Lesson>) {
+    order_lessons(LessonOrder::Forget(lesson));
+}
+
+fn order_lessons(order: LessonOrder) {
+    LESSON_ORDERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(order);
+    post(WM_LESSONS);
+}
+
 /// End the thread (the hooks are removed with it).
 pub fn stop() {
     post(WM_QUIT);
@@ -301,6 +337,7 @@ fn run(events: Sender<Event>, ctx: egui::Context) {
     state.apply(setup);
     state.foreground_changed(unsafe { GetForegroundWindow() } as isize);
     state.poll_layout();
+    state.take_lesson_orders();
     STATE.with(|s| *s.borrow_mut() = Some(state));
 
     let module =
@@ -387,6 +424,9 @@ fn run(events: Sender<Event>, ctx: egui::Context) {
                     }
                 });
             }
+            WM_LESSONS => {
+                with_state(State::take_lesson_orders);
+            }
             WM_PASSWORD => {
                 let password = PASSWORD.load(Ordering::Relaxed);
                 with_state(|s| {
@@ -445,6 +485,25 @@ impl State {
     fn send(&self, event: Event) {
         if self.events.send(event).is_ok() {
             self.ctx.request_repaint();
+        }
+    }
+
+    /// Do what the UI asked of the lessons.
+    fn take_lesson_orders(&mut self) {
+        let orders = std::mem::take(&mut *LESSON_ORDERS.lock().unwrap_or_else(|e| e.into_inner()));
+        for order in orders {
+            match order {
+                LessonOrder::Load(lessons) => self.engine.set_lessons(lessons),
+                LessonOrder::Forget(lesson) => self.engine.forget(lesson.as_ref()),
+            }
+        }
+        self.send_lessons();
+    }
+
+    /// The lessons to the UI, when they changed.
+    fn send_lessons(&mut self) {
+        if self.engine.take_lessons_changed() {
+            self.send(Event::Learned(self.engine.lessons().to_vec()));
         }
     }
 
@@ -565,6 +624,7 @@ impl State {
                 }
             }
         }
+        self.send_lessons();
         if !self.jobs.is_empty() {
             post(WM_JOB);
         }

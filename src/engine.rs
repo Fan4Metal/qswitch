@@ -12,6 +12,7 @@
 //! layout; repeated, it flips the word back (the keys know what they typed
 //! and what they show, so the gesture is a plain toggle of the last word).
 
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 use crate::lang::{Confidence, Judge, Lang};
@@ -118,20 +119,42 @@ const MAX_KEPT: usize = 3;
 /// At most this many short words before a word converted are converted
 /// with it (`z yt pyfk` → `я не знал`).
 const MAX_COMPANIONS: usize = 3;
-/// This many lessons and endings are remembered (in memory only), the
-/// oldest forgotten first.
-const MAX_LESSONS: usize = 1000;
+/// This many lessons are remembered, the oldest forgotten first.
+pub const MAX_LESSONS: usize = 2000;
 
-/// What the user has shown about a word (its letters as typed, without the
-/// signs at its ends, in lower case). Kept in memory only, for this run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lesson {
+/// What the user has shown about a word by correcting a conversion. The
+/// engine keeps them in memory; the UI saves them, if asked to, in a file
+/// only this Windows user can read (`learned.rs`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Lesson {
+    /// The word as typed, in lower case: its letters without the signs
+    /// typed at its ends for [`LessonKind::Leave`] and
+    /// [`LessonKind::Convert`], the whole word for [`LessonKind::Ending`].
+    pub word: String,
+    /// What the conversion makes of it (for `Leave`, what it is not to
+    /// become), in lower case: for the list in the window.
+    pub shown: String,
+    pub kind: LessonKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LessonKind {
     /// Right as typed: an automatic conversion of it was put back (the
     /// gesture, Ctrl+Z right after it). Not converted by itself again.
     Leave,
     /// Typed in the wrong layout: the gesture converted it after the
     /// automatic switch had left it. Converted by itself from now on.
     Convert,
+    /// The end of the word was corrected after a conversion: this many
+    /// keys at its end are kept as typed.
+    Ending(usize),
+}
+
+impl LessonKind {
+    fn is_ending(self) -> bool {
+        matches!(self, LessonKind::Ending(_))
+    }
 }
 
 /// A conversion just made, watched for its correction: Ctrl+Z right after
@@ -140,14 +163,10 @@ enum Lesson {
 /// `дела.`, or a letter for the sign kept).
 #[derive(Clone, Debug)]
 struct Watch {
-    /// The word's keys.
-    start: usize,
+    /// Where the word ends in the line.
     end: usize,
-    /// The word as typed, signs included, in lower case: what an ending
-    /// is remembered by.
-    word: String,
-    /// Its letters as typed: what a lesson is remembered by.
-    core: String,
+    /// Its keys as the conversion left them.
+    keys: Vec<Typed>,
     /// The keys kept as typed at its end.
     tail: usize,
     /// Converted by the automatic switch.
@@ -271,11 +290,10 @@ pub struct Engine {
     first_tap_up: Option<(u16, u64)>,
     /// The automatic switch holds off: a password field, a terminal.
     auto_blocked: bool,
-    /// What the user has shown about words, by their letters as typed.
-    lessons: Vec<(String, Lesson)>,
-    /// How many keys to keep as typed at the end of a word (as typed,
-    /// signs included), where the user corrected the conversion's end.
-    endings: Vec<(String, usize)>,
+    /// What the user has shown about words, oldest first.
+    lessons: Vec<Lesson>,
+    /// `lessons` changed since [`Engine::take_lessons_changed`].
+    lessons_changed: bool,
     /// The conversion just made, watched for its correction.
     watch: Option<Watch>,
 }
@@ -297,32 +315,65 @@ impl Engine {
             first_tap_up: None,
             auto_blocked: false,
             lessons: Vec::new(),
-            endings: Vec::new(),
+            lessons_changed: false,
             watch: None,
         }
     }
 
-    /// What the user has shown about the word with these letters.
-    fn lesson(&self, core: &str) -> Option<Lesson> {
-        self.lessons.iter().find(|(w, _)| w == core).map(|&(_, l)| l)
+    /// What the user has shown about the word with these letters:
+    /// `Leave` or `Convert`.
+    fn lesson(&self, core: &str) -> Option<LessonKind> {
+        self.lessons
+            .iter()
+            .find(|l| l.word == core && !l.kind.is_ending())
+            .map(|l| l.kind)
     }
 
-    /// Remember a lesson, in place of an earlier one about the word.
-    fn learn(&mut self, core: String, lesson: Lesson) {
-        self.lessons.retain(|(w, _)| *w != core);
+    /// How many keys to keep as typed at the end of the word.
+    fn ending(&self, word: &str) -> Option<usize> {
+        self.lessons.iter().find(|l| l.word == word).and_then(|l| match l.kind {
+            LessonKind::Ending(tail) => Some(tail),
+            _ => None,
+        })
+    }
+
+    /// Remember a lesson, in place of an earlier one of its sort about the
+    /// word.
+    fn learn(&mut self, word: String, shown: String, kind: LessonKind) {
+        self.lessons
+            .retain(|l| !(l.word == word && l.kind.is_ending() == kind.is_ending()));
         if self.lessons.len() >= MAX_LESSONS {
             self.lessons.remove(0);
         }
-        self.lessons.push((core, lesson));
+        self.lessons.push(Lesson { word, shown, kind });
+        self.lessons_changed = true;
     }
 
-    /// Remember how many keys to keep at the end of the word.
-    fn learn_ending(&mut self, word: String, tail: usize) {
-        self.endings.retain(|(w, _)| *w != word);
-        if self.endings.len() >= MAX_LESSONS {
-            self.endings.remove(0);
+    /// What has been learned, oldest first.
+    pub fn lessons(&self) -> &[Lesson] {
+        &self.lessons
+    }
+
+    /// Whether the lessons changed since the last call (by a correction or
+    /// [`Engine::forget`]; not by [`Engine::set_lessons`]).
+    pub fn take_lessons_changed(&mut self) -> bool {
+        std::mem::take(&mut self.lessons_changed)
+    }
+
+    /// Lessons read back from the file, in place of any learned.
+    pub fn set_lessons(&mut self, mut lessons: Vec<Lesson>) {
+        let extra = lessons.len().saturating_sub(MAX_LESSONS);
+        lessons.drain(..extra);
+        self.lessons = lessons;
+    }
+
+    /// Forget a lesson; all of them for `None`.
+    pub fn forget(&mut self, lesson: Option<&Lesson>) {
+        match lesson {
+            Some(lesson) => self.lessons.retain(|l| l != lesson),
+            None => self.lessons.clear(),
         }
-        self.endings.push((word, tail));
+        self.lessons_changed = true;
     }
 
     /// The automatic switch holds off while this is set (a password
@@ -526,7 +577,7 @@ impl Engine {
                 && w.auto
                 && w.popped.is_none()
             {
-                self.learn(w.core, Lesson::Leave);
+                self.learn(core_as_typed(&w.keys), core_shown(&w.keys), LessonKind::Leave);
             }
             self.watch = None;
             if key.vk == vk::BACK {
@@ -632,8 +683,8 @@ impl Engine {
         // those converted by hand after this switch left them are converted.
         let core = self.core_as_typed(start, end);
         let judge = match self.lesson(&core) {
-            Some(Lesson::Leave) => return,
-            Some(Lesson::Convert) => Judge::Gesture,
+            Some(LessonKind::Leave) => return,
+            Some(_) => Judge::Gesture,
             None => Judge::Auto(confidence),
         };
         let Some((lead, tail)) = self.choose(start, end, layout, judge) else {
@@ -654,20 +705,17 @@ impl Engine {
     /// A watch over the conversion of the word `start..end` just made.
     fn watch_for(&self, start: usize, end: usize, tail: usize, auto: bool) -> Watch {
         Watch {
-            start,
             end,
-            word: self.as_typed(start, end),
-            core: self.core_as_typed(start, end),
+            keys: self.keys(start, end),
             tail,
             auto,
             popped: None,
         }
     }
 
-    /// The word `start..end` as typed, signs included, in lower case.
-    fn as_typed(&self, start: usize, end: usize) -> String {
-        let word: String = self.line.range(start..end).map(|t| t.char_in(t.typed)).collect();
-        word.to_lowercase()
+    /// The keys `start..end` of the line.
+    fn keys(&self, start: usize, end: usize) -> Vec<Typed> {
+        self.line.range(start..end).copied().collect()
     }
 
     /// The last key of the word converted (`popped`, taken by Backspace)
@@ -687,9 +735,26 @@ impl Engine {
         } else {
             return;
         };
-        if tail < watch.end - watch.start {
-            self.learn_ending(watch.word.clone(), tail);
+        let keys = &watch.keys;
+        let n = keys.len();
+        if tail >= n {
+            return;
         }
+        let word: String = keys.iter().map(|t| t.char_in(t.typed)).collect();
+        let shown: String = keys
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if i >= n - tail {
+                    t.char_in(t.typed)
+                } else if i >= n - watch.tail {
+                    t.char_in(1 - t.typed)
+                } else {
+                    t.on_screen()
+                }
+            })
+            .collect();
+        self.learn(word.to_lowercase(), shown.to_lowercase(), LessonKind::Ending(tail));
     }
 
     /// The word `start..end` may be judged by the automatic switch: typed
@@ -746,7 +811,7 @@ impl Engine {
             let core = self.core_as_typed(s, e);
             if !self.untouched(s, e, layout)
                 || core.chars().count() >= crate::lang::MIN_LETTERS
-                || self.lesson(&core) == Some(Lesson::Leave)
+                || self.lesson(&core) == Some(LessonKind::Leave)
             {
                 return;
             }
@@ -785,15 +850,7 @@ impl Engine {
     /// The letters of the word `start..end` as typed, without the signs
     /// typed at its ends, in lower case: what a lesson is kept by.
     fn core_as_typed(&self, start: usize, end: usize) -> String {
-        let word = self.line.range(start..end);
-        let lead = word.clone().take_while(|t| t.typed_as_sign()).count();
-        let tail = word.clone().rev().take_while(|t| t.typed_as_sign()).count();
-        let core: String = if lead + tail < end - start {
-            self.line.range(start + lead..end - tail).map(|t| t.char_in(t.typed)).collect()
-        } else {
-            word.map(|t| t.char_in(t.typed)).collect()
-        };
-        core.to_lowercase()
+        core_as_typed(&self.keys(start, end))
     }
 
     /// The readings of the word `start..end` (typed in one layout, shown
@@ -864,8 +921,7 @@ impl Engine {
             };
         // An end the user corrected before is kept as corrected.
         let word = typed.to_lowercase();
-        let learned = self.endings.iter().find(|(w, _)| *w == word).map(|&(_, t)| t);
-        match learned {
+        match self.ending(&word) {
             Some(t) if judge != Judge::Companion => readings
                 .iter()
                 .find(|r| r.1 == t && (r.0 == lead || r.0 == 0))
@@ -928,9 +984,10 @@ impl Engine {
             verdict.effects.push(Effect::SwitchLayout(to));
             // A word long enough for the automatic switch to judge, which
             // it left (or would have): converted by itself from now on.
-            let core = self.core_as_typed(start, end);
+            let keys = self.keys(start, end);
+            let core = core_as_typed(&keys);
             if !self.auto_blocked && core.chars().count() >= crate::lang::MIN_LETTERS {
-                self.learn(core, Lesson::Convert);
+                self.learn(core, core_shown(&keys), LessonKind::Convert);
             }
             self.watch = Some(self.watch_for(start, end, tail, false));
             return;
@@ -954,11 +1011,13 @@ impl Engine {
                 (true, back && t.typed == to, auto && t.auto)
             });
         if any && back {
-            let core = self.core_as_typed(start, end);
+            let keys = self.keys(start, end);
+            let core = core_as_typed(&keys);
             if auto {
-                self.learn(core, Lesson::Leave);
-            } else if self.lesson(&core) == Some(Lesson::Convert) {
-                self.lessons.retain(|(w, _)| *w != core);
+                self.learn(core, core_shown(&keys), LessonKind::Leave);
+            } else if self.lesson(&core) == Some(LessonKind::Convert) {
+                self.lessons.retain(|l| !(l.word == core && l.kind == LessonKind::Convert));
+                self.lessons_changed = true;
             }
         }
         self.watch = None;
@@ -1002,6 +1061,31 @@ impl Engine {
                 .to_owned(),
         });
     }
+}
+
+/// The keys of a word without the signs typed at its ends (all of them
+/// when it is signs alone).
+fn core_of(keys: &[Typed]) -> &[Typed] {
+    let lead = keys.iter().take_while(|t| t.typed_as_sign()).count();
+    let tail = keys.iter().rev().take_while(|t| t.typed_as_sign()).count();
+    if lead + tail < keys.len() {
+        &keys[lead..keys.len() - tail]
+    } else {
+        keys
+    }
+}
+
+/// The letters of a word as typed, without the signs typed at its ends,
+/// in lower case: what a lesson is kept by.
+fn core_as_typed(keys: &[Typed]) -> String {
+    let core: String = core_of(keys).iter().map(|t| t.char_in(t.typed)).collect();
+    core.to_lowercase()
+}
+
+/// The same letters as they are on the screen, in lower case.
+fn core_shown(keys: &[Typed]) -> String {
+    let core: String = core_of(keys).iter().map(Typed::on_screen).collect();
+    core.to_lowercase()
 }
 
 #[cfg(test)]
@@ -1831,5 +1915,55 @@ mod tests {
         t.type_text("ltkf.");
         t.double_shift();
         assert_eq!(t.engine.screen(), "дела. дела.");
+    }
+
+    #[test]
+    fn lessons_are_listed_carried_over_and_forgotten() {
+        let mut t = Typer::new(auto_config());
+        t.type_text("ghbdtn ");
+        t.double_shift();
+        t.layout = 0;
+        t.type_text("ltkf.");
+        t.double_shift();
+        t.press(vk::BACK, 20);
+        t.layout = 1;
+        t.type_text("/");
+        assert!(t.engine.take_lessons_changed());
+        assert!(!t.engine.take_lessons_changed());
+        let lesson = |word: &str, shown: &str, kind| Lesson {
+            word: word.into(),
+            shown: shown.into(),
+            kind,
+        };
+        let learned = t.engine.lessons().to_vec();
+        assert_eq!(
+            learned,
+            [
+                lesson("ghbdtn", "привет", LessonKind::Leave),
+                lesson("ltkf", "дела", LessonKind::Convert),
+                lesson("ltkf.", "дела.", LessonKind::Ending(1)),
+            ]
+        );
+        // In a new run, read back.
+        let mut t = Typer::new(auto_config());
+        t.engine.set_lessons(learned.clone());
+        assert!(!t.engine.take_lessons_changed());
+        assert!(replace(&t.type_text("ghbdtn ")).is_none());
+        assert_eq!(replace(&t.type_text("ltkf. ")), Some((6, "дела. ".to_owned())));
+        // Forgotten one by one, and all.
+        t.engine.forget(Some(&learned[0]));
+        assert!(t.engine.take_lessons_changed());
+        t.layout = 0;
+        assert!(replace(&t.type_text("ghbdtn ")).is_some());
+        t.engine.forget(None);
+        t.layout = 0;
+        assert_eq!(replace(&t.type_text("ltkf. ")), Some((6, "делаю ".to_owned())));
+        // Read back, the newest are kept.
+        let many = (0..MAX_LESSONS + 5)
+            .map(|i| lesson(&format!("w{i}"), "", LessonKind::Leave))
+            .collect();
+        t.engine.set_lessons(many);
+        assert_eq!(t.engine.lessons().len(), MAX_LESSONS);
+        assert_eq!(t.engine.lessons()[0].word, "w5");
     }
 }
