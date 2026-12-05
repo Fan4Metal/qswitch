@@ -77,6 +77,7 @@ impl AboutDialog {
                 if !LICENSE.is_empty() {
                     ui.weak(tr!(format!("{LICENSE} License"), format!("Лицензия {LICENSE}")));
                 }
+                data_credits(ui);
                 let stored = crate::settings::location();
                 let place = ui.weak(if stored.portable {
                     tr!("Settings: next to the program (portable)", "Настройки: рядом с программой (портативно)")
@@ -126,6 +127,46 @@ impl AboutDialog {
         if closed {
             self.open = false;
         }
+    }
+}
+
+/// The word frequency lists the automatic switch's letter tables and word
+/// lists are built from (`tools/make_ngrams.py`), embedded in the program:
+/// their licence, CC BY-SA 4.0, asks that the source, its author and the
+/// licence be named where they are shared. qswitch's own; the other apps
+/// of the family have no such data.
+const FREQUENCY_WORDS: &str = "https://github.com/hermitdave/FrequencyWords";
+const CC_BY_SA: &str = "https://creativecommons.org/licenses/by-sa/4.0/";
+
+fn data_credits(ui: &mut Ui) {
+    let about = tr!(
+        "The letter statistics and the word lists of the automatic switch are built from these word frequency lists and are under the same licence",
+        "Статистика букв и списки слов автопереключения построены по этим частотным спискам слов и распространяются под той же лицензией"
+    );
+    ui.weak(tr!("Word statistics:", "Статистика слов:")).on_hover_text(about);
+    // A link, a label and a link in a row, centred by hand as the
+    // language list below: their widths measured first.
+    let author = " (Hermit Dave),";
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
+            .size()
+            .x
+    };
+    let total = width("FrequencyWords") + width(author) + width("CC BY-SA 4.0") + ui.spacing().item_spacing.x * 2.0;
+    ui.horizontal(|ui| {
+        ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
+        link(ui, "FrequencyWords", FREQUENCY_WORDS);
+        ui.weak(author).on_hover_text(about);
+        link(ui, "CC BY-SA 4.0", CC_BY_SA);
+    });
+}
+
+/// A link that opens `url` in the browser.
+fn link(ui: &mut Ui, text: &str, url: &str) {
+    if ui.link(text).on_hover_text(url).clicked() && !crate::win::shell_open(url) {
+        log::warn!("could not open {url}");
     }
 }
 
