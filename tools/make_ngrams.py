@@ -23,6 +23,7 @@ chosen with these numbers.
 """
 
 import math
+import struct
 import sys
 import urllib.request
 from pathlib import Path
@@ -60,6 +61,17 @@ INNER_CAPITAL = 3.0
 KEEP = 1.0
 KEEP_SIGN = 0.25
 MIN_LETTERS = 3
+
+# The word lists (data/words_<lang>.bin): words seen at least MIN_COUNT
+# times, each with the cost of its share of the list (-log10, times 16, in
+# a byte). A word's letters cost -log10(LIST_SHARE * P_list + (1 -
+# LIST_SHARE) * P_trigrams): a word of the list costs about what its share
+# says, any other what the trigrams say, plus -log10(1 - LIST_SHARE).
+MIN_COUNT = 3
+LIST_SHARE = 0.9
+# Words per block of the packed list: the first in full, the others as
+# the length shared with the word before and the rest.
+BLOCK = 32
 # The signs of a path, an address or code (src/engine.rs NOT_A_WORD).
 NOT_A_WORD = "/\\@:#&=%+_~^|<>{}()[]*$`\""
 
@@ -108,6 +120,79 @@ def build(lang, words):
     return table
 
 
+def listed(words):
+    """The word list: word -> cost byte, the counts of a word's spellings
+    (`Hello`, `hello`) added up."""
+    merged = {}
+    for word, count in words:
+        merged[word] = merged.get(word, 0) + count
+    total = sum(merged.values())
+    return {
+        w: min(255, round(-math.log10(c / total) * SCALE)) for w, c in merged.items() if c >= MIN_COUNT
+    }
+
+
+def pack(lang, costs):
+    """The packed list: u32 the number of blocks, a u32 offset of each
+    block into the data after the offsets, then the blocks. A word is its
+    letters as indices of the alphabet (1-based), in byte order; in a
+    block the first is its length, its letters and its cost byte, each
+    other the length it shares with the one before, the length of the rest,
+    the rest and its cost byte (`Lang::listed` reads it)."""
+    index = {c: i + 1 for i, c in enumerate(ALPHABETS[lang])}
+    items = sorted((bytes(index[c] for c in w), q) for w, q in costs.items() if len(w) < 256)
+    offsets = []
+    data = bytearray()
+    for start in range(0, len(items), BLOCK):
+        offsets.append(len(data))
+        before = b""
+        for key, q in items[start : start + BLOCK]:
+            if not before:
+                data += bytes([len(key)]) + key + bytes([q])
+            else:
+                shared = 0
+                while shared < min(len(before), len(key)) and before[shared] == key[shared]:
+                    shared += 1
+                rest = key[shared:]
+                data += bytes([shared, len(rest)]) + rest + bytes([q])
+            before = key
+    head = struct.pack("<I", len(offsets)) + b"".join(struct.pack("<I", o) for o in offsets)
+    return head + bytes(data)
+
+
+def unpack(lang, packed):
+    """The list back from `pack`, for the check that both agree."""
+    alphabet = ALPHABETS[lang]
+    blocks = struct.unpack_from("<I", packed, 0)[0]
+    base = 4 + 4 * blocks
+    firsts = {base + o for o in struct.unpack_from(f"<{blocks}I", packed, 4)}
+    out = {}
+    pos = base
+    while pos < len(packed):
+        if pos in firsts:
+            n = packed[pos]
+            key = packed[pos + 1 : pos + 1 + n]
+            pos += 1 + n
+        else:
+            shared, n = packed[pos], packed[pos + 1]
+            key = key[:shared] + packed[pos + 2 : pos + 2 + n]
+            pos += 2 + n
+        out["".join(alphabet[i - 1] for i in key)] = packed[pos]
+        pos += 1
+    return out
+
+
+def mix(trigrams, list_cost):
+    """The letters' cost: the trigrams' sum, the list's cost (a byte's
+    value / 16) or None (`lang::mix`)."""
+    a = trigrams - math.log10(1 - LIST_SHARE)
+    if list_cost is None:
+        return a
+    b = list_cost - math.log10(LIST_SHARE)
+    lo, hi = min(a, b), max(a, b)
+    return lo - math.log10(1 + 10 ** (lo - hi))
+
+
 def cost(table, alphabet, word):
     """The mean cost per trigram of `word`, or None for a letter outside."""
     index = {c: i + 1 for i, c in enumerate(alphabet)}
@@ -122,9 +207,11 @@ def cost(table, alphabet, word):
     return total / (len(seq) - 2) / SCALE
 
 
-def score(table, lang, reading):
+def score(model, lang, reading):
     """A reading as a word of `lang` with signs about it (`Lang::score`):
-    (total cost, letters' mean cost per trigram, letters), or None."""
+    (total cost, letters' mean cost per trigram, letters, in the list), or
+    None. `model`: the trigram table and the word list (or None)."""
+    table, costs = model
     alphabet = ALPHABETS[lang]
     is_letter = [c.lower() in alphabet for c in reading]
     if not any(is_letter):
@@ -147,7 +234,9 @@ def score(table, lang, reading):
         edges += INNER_CAPITAL
     mean = cost(table, alphabet, core.lower())
     trigrams = len(core) + 1
-    return (mean * trigrams + edges, mean, len(core))
+    q = costs.get(core.lower()) if costs else None
+    letters = mix(mean * trigrams, None if q is None else q / SCALE)
+    return (letters + edges, mean, len(core), q is not None)
 
 
 def readings(keys):
@@ -174,10 +263,10 @@ def readings(keys):
     return out
 
 
-def decide(tables, keys, cur, margin, cap, auto):
+def decide(models, keys, cur, margin, cap, auto):
     """The gesture's (auto False) or the automatic switch's choice for a
     word's keys typed in `cur`'s layout: the string shown after, or None
-    when the automatic switch leaves it (`lang::decide`)."""
+    when the automatic switch leaves it (`lang::choose`)."""
     oth = OTHER[cur]
     if auto:
         if any(t.isdigit() for t, _ in keys):
@@ -187,13 +276,14 @@ def decide(tables, keys, cur, margin, cap, auto):
             edge_ok = (i == 0 and o in LEAD) or (i == len(keys) - 1 and o in TAIL)
             if both_signs and t in NOT_A_WORD and not edge_ok:
                 return None
-    typed = score(tables[cur], cur, "".join(t for t, _ in keys))
+    typed = score(models[cur], cur, "".join(t for t, _ in keys))
     best = None
     for s, price in readings(keys):
-        sc = score(tables[oth], oth, s)
+        sc = score(models[oth], oth, s)
         if sc is None:
             continue
-        if auto and (sc[2] < MIN_LETTERS or sc[1] > cap):
+        # A word of the list is plausible whatever its trigrams.
+        if auto and (sc[2] < MIN_LETTERS or (sc[1] > cap and not sc[3])):
             continue
         if best is None or sc[0] + price < best[0]:
             best = (sc[0] + price, s)
@@ -206,7 +296,7 @@ def decide(tables, keys, cur, margin, cap, auto):
     return None
 
 
-def calibrate(tables, words):
+def calibrate(models, words):
     """Words typed right and in the other layout, with a sign after them
     and without: what the automatic switch and the gesture make of them."""
     pairs = ((1.0, 3.0), (1.3, 2.5), (1.5, 2.5), (2.0, 2.5), (2.5, 2.0))
@@ -234,10 +324,10 @@ def calibrate(tables, words):
             for kind, items in cases.items():
                 cur = lang if kind == "right" else oth
                 if kind != "right":
-                    ok = [(c, decide(tables, k, cur, 0, 0, False) == want) for _, c, k, want in items]
+                    ok = [(c, decide(models, k, cur, 0, 0, False) == want) for _, c, k, want in items]
                     print(f"    {kind:5} gesture right: {rate(ok, total)}")
                 for margin, cap in pairs:
-                    ok = [(c, decide(tables, k, cur, margin, cap, True) == want) for _, c, k, want in items]
+                    ok = [(c, decide(models, k, cur, margin, cap, True) == want) for _, c, k, want in items]
                     if kind == "right":
                         bad = [(c, not good) for c, good in ok]
                         print(f"    {kind:5} margin {margin} cap {cap}: false alarms {rate(bad, total)}")
@@ -261,13 +351,27 @@ def main():
             DATA.mkdir(exist_ok=True)
             path.write_bytes(table)
             print(f"{path.relative_to(ROOT)}: {len(table)} bytes from {len(words[lang])} words")
+            costs = listed(words[lang])
+            packed = pack(lang, costs)
+            assert unpack(lang, packed) == costs
+            path = DATA / f"words_{lang}.bin"
+            path.write_bytes(packed)
+            print(f"{path.relative_to(ROOT)}: {len(packed)} bytes, {len(costs)} words")
     # The calibration on words the tables have not seen: every tenth word
     # is held out, and tables without them are built for it alone.
     held_out = {lang: [w for i, w in enumerate(words[lang]) if i % 10 == 0] for lang in ALPHABETS}
     rest = {lang: [w for i, w in enumerate(words[lang]) if i % 10 != 0] for lang in ALPHABETS}
+    tables = {lang: build(lang, rest[lang]) for lang in ALPHABETS}
+    costs = {lang: listed(words[lang]) for lang in ALPHABETS}
     print()
-    print("calibration on every tenth word, with tables built without them")
-    calibrate({lang: build(lang, rest[lang]) for lang in ALPHABETS}, held_out)
+    print("calibration on every tenth word, with tables built without them; the words in the list")
+    calibrate({lang: (tables[lang], costs[lang]) for lang in ALPHABETS}, held_out)
+    print()
+    print("the same with the words not in the list (a word the list does not have)")
+    for lang in ALPHABETS:
+        for w, _ in held_out[lang]:
+            costs[lang].pop(w, None)
+    calibrate({lang: (tables[lang], costs[lang]) for lang in ALPHABETS}, held_out)
 
 
 if __name__ == "__main__":

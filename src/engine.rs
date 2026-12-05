@@ -1011,6 +1011,7 @@ mod tests {
             // A letter on a sign's key.
             (",snm", "быть"),
             ("pyf.", "знаю"),
+            ("ltkf.", "делаю"),
             ("[jhjij", "хорошо"),
             ("\"nj", "Это"),
             ("vj;tn", "может"),
@@ -1391,6 +1392,7 @@ mod tests {
             // Letters on signs' keys.
             (",eltn ", "будет "),
             ("pyf. ", "знаю "),
+            ("ltkf. ", "делаю "),
             ("[jhjij ", "хорошо "),
             ("\"nj ", "Это "),
         ] {

@@ -5,8 +5,15 @@
 //! a word. Each language has a table of letter trigrams with the cost of
 //! each (`-log10` of its probability, times 16, in a byte), built by
 //! `tools/make_ngrams.py` from a word frequency list and embedded here.
-//! A reading of a word's keys is scored as its letters (the sum of their
-//! trigrams' costs, the boundaries included) plus the signs before and
+//! Each language also has a word list with the share of each word
+//! (`data/words_<lang>.bin`, from the same frequency list, packed by the
+//! same tool and searched where it is embedded, with nothing loaded): a
+//! word of the list costs about what its share says, any other what its
+//! trigrams say and a little more, so `делаю` wins over `дела.` and
+//! `here` stays `here` though `руку` is a word too.
+//!
+//! A reading of a word's keys is scored as its letters (their cost as a
+//! word, from the list and the trigrams) plus the signs before and
 //! after them, each at the price of how often a word stands by it: so
 //! `here.` reads as `here` and a period, not as no English word at all,
 //! and `ghbdtn,` read in Russian as `привет,` beats `приветб`. A word is
@@ -45,6 +52,73 @@ impl Lang {
             Lang::En => include_bytes!("../data/ngrams_en.bin"),
             Lang::Ru => include_bytes!("../data/ngrams_ru.bin"),
         }
+    }
+
+    /// The packed word list (`tools/make_ngrams.py`, `pack`): u32 the
+    /// number of blocks, a u32 offset of each into the data after them,
+    /// then the blocks of words in byte order, each word its letters as
+    /// indices of the alphabet; the first of a block is its length, its
+    /// letters and its cost byte, each other the length it shares with
+    /// the one before, the length of the rest, the rest and its cost byte.
+    fn words(self) -> &'static [u8] {
+        match self {
+            Lang::En => include_bytes!("../data/words_en.bin"),
+            Lang::Ru => include_bytes!("../data/words_ru.bin"),
+        }
+    }
+
+    /// The cost of a word in the list (`-log10` of its share), `None` for
+    /// a word the list does not have: the block whose first word is the
+    /// last not after it, found by halves, then walked.
+    fn listed(self, word: &str) -> Option<f32> {
+        let key: Vec<u8> = word
+            .chars()
+            .map(|c| self.index(c).and_then(|i| u8::try_from(i).ok()))
+            .collect::<Option<_>>()?;
+        let data = self.words();
+        let u32_at = |pos: usize| {
+            u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize
+        };
+        let blocks = u32_at(0);
+        let base = 4 + 4 * blocks;
+        let block = |b: usize| base + u32_at(4 + 4 * b);
+        let first = |b: usize| {
+            let p = block(b);
+            &data[p + 1..p + 1 + usize::from(data[p])]
+        };
+        let (mut lo, mut hi) = (0, blocks);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            if first(mid) <= key.as_slice() {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        let b = lo.checked_sub(1)?;
+        let end = if b + 1 < blocks { block(b + 1) } else { data.len() };
+        let mut pos = block(b);
+        let mut current: Vec<u8> = Vec::with_capacity(32);
+        while pos < end {
+            if current.is_empty() {
+                let n = usize::from(data[pos]);
+                current.extend_from_slice(&data[pos + 1..pos + 1 + n]);
+                pos += 1 + n;
+            } else {
+                let (shared, n) = (usize::from(data[pos]), usize::from(data[pos + 1]));
+                current.truncate(shared);
+                current.extend_from_slice(&data[pos + 2..pos + 2 + n]);
+                pos += 2 + n;
+            }
+            let cost = f32::from(data[pos]) / 16.0;
+            pos += 1;
+            match current.as_slice().cmp(&key) {
+                std::cmp::Ordering::Equal => return Some(cost),
+                std::cmp::Ordering::Greater => return None,
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        None
     }
 
     /// The index of a letter in the table (lower case), `None` for a
@@ -97,12 +171,33 @@ impl Lang {
         let word: String = core.iter().collect();
         let mean = self.cost(&word)?;
         let trigrams = core.len() + 1;
+        let listed = self.listed(&word);
         Some(Score {
-            total: mean * trigrams as f32 + edges,
+            total: mix(mean * trigrams as f32, listed) + edges,
             mean,
             letters: core.len(),
+            listed: listed.is_some(),
         })
     }
+}
+
+/// The share of the word list in a word's probability; the trigrams have
+/// the rest.
+const LIST_SHARE: f32 = 0.9;
+
+/// The cost of a word's letters, `-log10` of `LIST_SHARE` × its share of
+/// the list (`listed`, `None` for a word not in it) plus the rest × the
+/// probability the trigrams give (`trigrams`, their costs summed);
+/// computed on the logarithms, since the probabilities are too small for
+/// an `f32`. `tools/make_ngrams.py` mirrors it (`mix`).
+fn mix(trigrams: f32, listed: Option<f32>) -> f32 {
+    let a = trigrams - (1.0 - LIST_SHARE).log10();
+    let Some(listed) = listed else {
+        return a;
+    };
+    let b = listed - LIST_SHARE.log10();
+    let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+    lo - (1.0 + 10f32.powf(lo - hi)).log10()
 }
 
 /// A reading of a word's keys judged as a word of a language.
@@ -114,6 +209,8 @@ pub struct Score {
     pub mean: f32,
     /// How many letters.
     pub letters: usize,
+    /// The letters make a word of the list.
+    pub listed: bool,
 }
 
 /// What a sign before a word costs: `-log10` of how often a word has it
@@ -158,10 +255,12 @@ const INNER_CAPITAL: f32 = 3.0;
 /// letters were typed blind, the sign by sight, which is less usual than
 /// all of them blind. Per end kept. Chosen with `tools/make_ngrams.py`
 /// between the words with ю or б on a sign's key at the end typed blind
-/// (`pyf.` → `знаю`, right for 95 % of them) and the words typed blind
-/// before a comma or a period typed by sight (`ghbdtn,` → `привет,`, 95 %;
-/// `ghbdtn.` → `привет.`, 60 %: `-ю` is a common ending, and the
-/// trigrams cannot tell `делаю` from `дела.`).
+/// (`pyf.` → `знаю`) and the words typed blind before a comma or a period
+/// typed by sight (`ghbdtn,` → `привет,`, `ghbdtn.` → `привет.`): for
+/// words of the list, 99 % of each come out right. For a word the list
+/// does not have, the trigrams alone decide, and cannot always tell
+/// `делаю` from `дела.` (95 % of the first kind, 95 % of commas and 60 %
+/// of periods: `-ю` is a common ending).
 pub const KEEP: f32 = 1.0;
 /// The same for a sign kept whose key gives a sign in the other layout
 /// too (`руддщ,`: `hello,` or `hello?`): either was meant, and how often
@@ -195,9 +294,11 @@ impl Confidence {
     /// the greatest cost the other reading's letters may have, per
     /// trigram. Chosen with `tools/make_ngrams.py`: on words the tables
     /// have not seen, alone or with a comma or a period after them, the
-    /// bold pair catches 94–99 % of the words typed in the other layout
-    /// and misfires on at most 0.1 % of the words typed right; the
-    /// cautious pair catches 67–99 % with no misfire.
+    /// bold pair catches 97–99 % of the words of the list typed in the
+    /// other layout (94–99 % of those the list does not have) and misfires
+    /// on none of the list's words typed right (at most 0.1 % of the
+    /// others); the cautious pair catches 82–99 % (67–99 %) with no
+    /// misfire.
     fn thresholds(self) -> (f32, f32) {
         match self {
             Confidence::Cautious => (2.0, 2.5),
@@ -229,8 +330,9 @@ pub fn choose(
         let Some(score) = oth.score(text) else {
             continue;
         };
+        // A word of the list is plausible whatever its trigrams.
         if let Some((_, plausible)) = limits
-            && (score.letters < MIN_LETTERS || score.mean > plausible)
+            && (score.letters < MIN_LETTERS || (score.mean > plausible && !score.listed))
         {
             continue;
         }
@@ -333,6 +435,41 @@ mod tests {
         assert_eq!(pick("\"nj", &[("Это", 0.0), ("\"то", KEEP)]).as_deref(), Some("Это"));
         // Signs alone are no word in any reading.
         assert_eq!(pick("//", &[("..", 0.0)]), None);
+    }
+
+    #[test]
+    fn the_word_list_is_searched_where_it_is_embedded() {
+        // The first and the last words, and some between.
+        assert!(Lang::En.listed("a").is_some());
+        assert!(Lang::En.listed("'z").is_some());
+        assert!(Lang::Ru.listed("а").is_some());
+        assert_eq!(Lang::En.listed("hello"), Some(52.0 / 16.0));
+        assert_eq!(Lang::En.listed("Hello"), Lang::En.listed("hello"));
+        for word in ["привет", "делаю", "дела", "знаю", "где"] {
+            assert!(Lang::Ru.listed(word).is_some(), "{word}");
+        }
+        // A frequent word costs less than a rare one.
+        assert!(Lang::Ru.listed("где").unwrap() < Lang::Ru.listed("луны").unwrap());
+        // Not there: a prefix, letters of no word, another alphabet.
+        for word in ["приве", "щщщщ", "hello", "при-вет"] {
+            assert_eq!(Lang::Ru.listed(word), None, "{word}");
+        }
+        assert_eq!(Lang::En.listed("ghbdtn"), None);
+        assert_eq!(Lang::En.listed("zzzzzzzz"), None);
+    }
+
+    #[test]
+    fn the_list_settles_what_the_trigrams_cannot() {
+        let pick = |typed: &str, readings: &[(&str, f32)]| {
+            let readings: Vec<(String, f32)> =
+                readings.iter().map(|&(s, p)| (s.to_owned(), p)).collect();
+            choose(typed, Lang::En, &readings, Lang::Ru, None).map(|i| readings[i].0.clone())
+        };
+        assert_eq!(pick("ltkf.", &[("делаю", 0.0), ("дела.", KEEP)]).as_deref(), Some("делаю"));
+        assert_eq!(pick("ghbdtn.", &[("приветю", 0.0), ("привет.", KEEP)]).as_deref(), Some("привет."));
+        // Both readings words: as typed wins unless much rarer.
+        assert!(!wrong_in_en("here", Confidence::Bold));
+        assert!(!wrong_in_en("keys", Confidence::Bold));
     }
 
     #[test]
