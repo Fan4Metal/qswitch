@@ -1,9 +1,17 @@
 //! The About dialog: icon, name, version, a short description, the author,
-//! the homepage, the license, where the settings are kept, the interface
-//! language and the update check. The same in every app of the family.
+//! the homepage, the license and the others' (the Licenses window), the
+//! source of the word statistics, where the settings are kept, the
+//! interface language and the update check. The same in every app of the
+//! family, but for the word statistics (qswitch's own).
+//!
+//! Groups parted by lines: who the program is; who made it with one row of
+//! links; what its word data comes from; where its settings are; the
+//! language; the updates. One colour a role: the text plain, the notes
+//! weak, the links as links.
 
 use egui::{Key, TextureHandle, Ui};
 
+use super::licenses::LicensesView;
 use crate::i18n::LangChoice;
 use crate::update::{Status, Updates, release_url, version_of};
 
@@ -13,6 +21,13 @@ const LICENSE: &str = env!("CARGO_PKG_LICENSE");
 const AUTHORS: &str = env!("CARGO_PKG_AUTHORS");
 /// Displayed icon size in points.
 const ICON: f32 = 64.0;
+/// The dialog's width in points: the description should fit on one line
+/// in both languages.
+const WIDTH: f32 = 380.0;
+/// The space between the groups and the lines that part them.
+const GAP: f32 = 8.0;
+/// Between the links of a row.
+const DOT: &str = "·";
 /// Width of the language list, enough for its longest entry.
 const LANG_WIDTH: f32 = 220.0;
 
@@ -24,6 +39,9 @@ pub struct AboutDialog {
     /// Interface language (kept in the settings).
     pub lang: LangChoice,
     icon: Option<TextureHandle>,
+    /// The Licenses window is shown in place of the dialog; closed, it
+    /// gives way to the dialog again.
+    licenses: Option<LicensesView>,
 }
 
 impl AboutDialog {
@@ -39,10 +57,18 @@ impl AboutDialog {
         if !self.open {
             return;
         }
+        if let Some(view) = &mut self.licenses {
+            if view.show(ctx) {
+                self.licenses = None;
+                self.fresh = true;
+            }
+            return;
+        }
         let fresh = std::mem::take(&mut self.fresh);
+        let mut show_licenses = None;
         let icon = super::app_icon(ctx, ICON, &mut self.icon);
         let modal = egui::Modal::new(egui::Id::new("about")).show(ctx, |ui| {
-            ui.set_width(340.0);
+            ui.set_width(WIDTH);
             // The cross in the top right corner, over the centred content
             // (a child Ui takes no room in the layout).
             let corner = egui::Rect::from_min_size(
@@ -55,42 +81,28 @@ impl AboutDialog {
                 ui.image((icon.id(), egui::vec2(ICON, ICON)));
                 ui.add_space(6.0);
                 ui.heading(crate::APP_NAME);
-                ui.label(tr!(format!("Version {}", crate::VERSION), format!("Версия {}", crate::VERSION)));
-                ui.add_space(8.0);
-                // A few words only (the gesture is explained on the
-                // Gestures page and in the README).
-                ui.label(tr!(
-                    "Fast keyboard layout switcher",
-                    "Быстрый переключатель раскладки клавиатуры"
-                ));
-                ui.add_space(8.0);
+                ui.weak(tr!(format!("Version {}", crate::VERSION), format!("Версия {}", crate::VERSION)));
+                ui.add_space(GAP);
+                // A few words only, the head of Cargo.toml's description
+                // (the gesture is explained in the window and the README).
+                ui.label(tr!("Fast keyboard layout switcher", "Быстрый переключатель раскладки клавиатуры"));
+                part(ui);
                 if !AUTHORS.is_empty() {
                     let authors = AUTHORS.replace(':', ", ");
                     ui.label(tr!(format!("Author: {authors}"), format!("Автор: {authors}")));
+                    ui.add_space(2.0);
                 }
-                if !REPOSITORY.is_empty()
-                    && ui.link(tr!("Homepage", "Сайт проекта")).on_hover_text(REPOSITORY).clicked()
-                    && !crate::win::shell_open(REPOSITORY)
-                {
-                    log::warn!("could not open {REPOSITORY}");
+                match links(ui) {
+                    Some(Link::Homepage) => open(REPOSITORY),
+                    Some(Link::License) => show_licenses = Some(LicensesView::default()),
+                    Some(Link::ThirdParty) => show_licenses = Some(LicensesView::third_party()),
+                    None => {}
                 }
-                if !LICENSE.is_empty() {
-                    ui.weak(tr!(format!("{LICENSE} License"), format!("Лицензия {LICENSE}")));
-                }
+                part(ui);
                 data_credits(ui);
-                let stored = crate::settings::location();
-                let place = ui.weak(if stored.portable {
-                    tr!("Settings: next to the program (portable)", "Настройки: рядом с программой (портативно)")
-                } else {
-                    tr!("Settings: in the user profile", "Настройки: в профиле пользователя")
-                });
-                match &stored.file {
-                    Some(path) => place.on_hover_text(path.display().to_string()),
-                    None => place.on_hover_text(tr!("Settings are not saved", "Настройки не сохраняются")),
-                };
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
+                part(ui);
+                settings_place(ui);
+                part(ui);
                 // The label over the list, both centred; a fixed width
                 // keeps the list from jumping when the language changes.
                 ui.weak(tr!("Interface language", "Язык интерфейса"));
@@ -112,9 +124,7 @@ impl AboutDialog {
                     self.lang = choice;
                     crate::i18n::set_lang(choice.resolve());
                 }
-                ui.add_space(8.0);
-                ui.separator();
-                ui.add_space(4.0);
+                part(ui);
                 update_section(ui, updates);
                 ui.add_space(4.0);
             });
@@ -124,10 +134,98 @@ impl AboutDialog {
             || (!fresh
                 && (ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
                     || modal.should_close()));
-        if closed {
+        if show_licenses.is_some() {
+            self.licenses = show_licenses;
+        } else if closed {
             self.open = false;
         }
     }
+}
+
+/// The line between two groups, with room on either side.
+fn part(ui: &mut Ui) {
+    ui.add_space(GAP);
+    ui.separator();
+    ui.add_space(GAP);
+}
+
+/// Opens `url` in the browser (eframe's `links` feature is off).
+fn open(url: &str) {
+    if !crate::win::shell_open(url) {
+        log::warn!("could not open {url}");
+    }
+}
+
+/// A piece of a centred row: a link or a weak note.
+enum Piece<T> {
+    Link(T, String),
+    Note(String),
+}
+
+/// `pieces` on one line, centred: a row is laid out from the left, so it
+/// is given its own width, which the centred column then centres. `tip`
+/// gives a link's tooltip; the link clicked.
+fn centred_row<T: Copy>(ui: &mut Ui, pieces: Vec<Piece<T>>, tip: impl Fn(T) -> Option<String>) -> Option<T> {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let width = |text: &str| ui.painter().layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE).size().x;
+    let space = ui.spacing().item_spacing.x;
+    let texts: f32 = pieces
+        .iter()
+        .map(|p| match p {
+            Piece::Link(_, text) | Piece::Note(text) => width(text),
+        })
+        .sum();
+    let size = egui::vec2(texts + (pieces.len() - 1) as f32 * space, ui.spacing().interact_size.y);
+    let layout = egui::Layout::left_to_right(egui::Align::Center);
+    let mut clicked = None;
+    ui.allocate_ui_with_layout(size, layout, |ui| {
+        for piece in pieces {
+            match piece {
+                Piece::Link(link, text) => {
+                    let mut response = ui.link(text);
+                    if let Some(tip) = tip(link) {
+                        response = response.on_hover_text(tip);
+                    }
+                    if response.clicked() {
+                        clicked = Some(link);
+                    }
+                }
+                Piece::Note(text) => {
+                    ui.weak(text);
+                }
+            }
+        }
+    });
+    clicked
+}
+
+/// A link of the dialog's row of links.
+#[derive(Clone, Copy)]
+enum Link {
+    Homepage,
+    License,
+    ThirdParty,
+}
+
+/// The homepage, the program's license and the others' on one line,
+/// centred, a dot between them; the one clicked.
+fn links(ui: &mut Ui) -> Option<Link> {
+    let mut items = Vec::new();
+    if !REPOSITORY.is_empty() {
+        items.push((Link::Homepage, tr!("Homepage", "Сайт проекта").to_owned()));
+    }
+    if !LICENSE.is_empty() {
+        items.push((Link::License, tr!(format!("{LICENSE} License"), format!("Лицензия {LICENSE}"))));
+    }
+    items.push((Link::ThirdParty, tr!("Third-party licenses…", "Сторонние лицензии…").to_owned()));
+    let mut pieces = Vec::new();
+    for (i, (link, text)) in items.into_iter().enumerate() {
+        if i > 0 {
+            pieces.push(Piece::Note(DOT.to_owned()));
+        }
+        pieces.push(Piece::Link(link, text));
+    }
+    centred_row(ui, pieces, |link| matches!(link, Link::Homepage).then(|| REPOSITORY.to_owned()))
 }
 
 /// The word frequency lists the automatic switch's letter tables and word
@@ -138,36 +236,39 @@ impl AboutDialog {
 const FREQUENCY_WORDS: &str = "https://github.com/hermitdave/FrequencyWords";
 const CC_BY_SA: &str = "https://creativecommons.org/licenses/by-sa/4.0/";
 
+/// The source of the word statistics: a weak note over a row of the list,
+/// its author and its licence.
 fn data_credits(ui: &mut Ui) {
     let about = tr!(
         "The letter statistics and the word lists of the automatic switch are built from these word frequency lists and are under the same licence",
         "Статистика букв и списки слов автопереключения построены по этим частотным спискам слов и распространяются под той же лицензией"
     );
-    ui.weak(tr!("Word statistics:", "Статистика слов:")).on_hover_text(about);
-    // A link, a label and a link in a row, centred by hand as the
-    // language list below: their widths measured first.
-    let author = " (Hermit Dave),";
-    let font = egui::TextStyle::Body.resolve(ui.style());
-    let width = |text: &str| {
-        ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), egui::Color32::WHITE)
-            .size()
-            .x
-    };
-    let total = width("FrequencyWords") + width(author) + width("CC BY-SA 4.0") + ui.spacing().item_spacing.x * 2.0;
-    ui.horizontal(|ui| {
-        ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
-        link(ui, "FrequencyWords", FREQUENCY_WORDS);
-        ui.weak(author).on_hover_text(about);
-        link(ui, "CC BY-SA 4.0", CC_BY_SA);
-    });
+    ui.weak(tr!("Word statistics of the automatic switch", "Статистика слов автопереключения"))
+        .on_hover_text(about);
+    ui.add_space(2.0);
+    let pieces = vec![
+        Piece::Link(FREQUENCY_WORDS, "FrequencyWords".to_owned()),
+        Piece::Note("(Hermit Dave)".to_owned()),
+        Piece::Note(DOT.to_owned()),
+        Piece::Link(CC_BY_SA, "CC BY-SA 4.0".to_owned()),
+    ];
+    if let Some(url) = centred_row(ui, pieces, |url| Some(url.to_owned())) {
+        open(url);
+    }
 }
 
-/// A link that opens `url` in the browser.
-fn link(ui: &mut Ui, text: &str, url: &str) {
-    if ui.link(text).on_hover_text(url).clicked() && !crate::win::shell_open(url) {
-        log::warn!("could not open {url}");
-    }
+/// Where the settings are kept, weak, the file's path in the tooltip.
+fn settings_place(ui: &mut Ui) {
+    let stored = crate::settings::location();
+    let place = ui.weak(if stored.portable {
+        tr!("Settings are kept next to the program (portable)", "Настройки хранятся рядом с программой (портативно)")
+    } else {
+        tr!("Settings are kept in the user profile", "Настройки хранятся в профиле пользователя")
+    });
+    match &stored.file {
+        Some(path) => place.on_hover_text(path.display().to_string()),
+        None => place.on_hover_text(tr!("Settings are not saved", "Настройки не сохраняются")),
+    };
 }
 
 /// The update check: the start-up option, a button to check now and the
@@ -186,13 +287,7 @@ fn update_section(ui: &mut Ui, updates: &mut Updates) {
         updates.start_if_due(ui.ctx());
     }
     let checking = updates.status == Status::Checking;
-    if ui
-        .add_enabled(
-            !checking,
-            egui::Button::new(tr!("Check now", "Проверить сейчас")),
-        )
-        .clicked()
-    {
+    if ui.add_enabled(!checking, egui::Button::new(tr!("Check now", "Проверить сейчас"))).clicked() {
         updates.start(ui.ctx());
     }
     match &updates.status {
@@ -206,10 +301,7 @@ fn update_section(ui: &mut Ui, updates: &mut Updates) {
             });
         }
         Status::UpToDate => {
-            ui.weak(tr!(
-                "This is the latest version",
-                "Установлена последняя версия"
-            ));
+            ui.weak(tr!("This is the latest version", "Установлена последняя версия"));
         }
         Status::Newer(release) => {
             let version = version_of(&release.tag).to_owned();
@@ -218,18 +310,13 @@ fn update_section(ui: &mut Ui, updates: &mut Updates) {
                 .link(tr!(format!("Version {version} is available"), format!("Доступна версия {version}")))
                 .on_hover_text(url.as_str())
                 .clicked()
-                && !crate::win::shell_open(&url)
             {
-                log::warn!("could not open {url}");
+                open(&url);
             }
             super::update_actions(ui, updates, &version);
         }
         Status::Failed(e) => {
-            ui.weak(tr!(
-                "Could not check for updates",
-                "Не удалось проверить обновления"
-            ))
-            .on_hover_text(e);
+            ui.weak(tr!("Could not check for updates", "Не удалось проверить обновления")).on_hover_text(e);
         }
     }
 }

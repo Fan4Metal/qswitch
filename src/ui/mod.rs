@@ -5,6 +5,7 @@
 
 pub mod about;
 pub mod icons;
+pub mod licenses;
 pub mod pages;
 
 use egui::{Response, TextureHandle, TextureOptions, ThemePreference, Ui};

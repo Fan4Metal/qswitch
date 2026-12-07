@@ -29,9 +29,9 @@ EXE_STEM = "qswitch"
 # The installer's AppId (setup.iss): a new GUID for every app, never reused.
 APP_ID = "{D0714DDC-AA47-43C1-AD18-942035492AAD}"
 # Files the installer takes from the repository (see [Files] in setup.iss).
-BUNDLED_FILES = ["LICENSE", "README.md", "README.ru.md"]
+BUNDLED_FILES = ["LICENSE", "README.md", "README.ru.md", "licenses/THIRD_PARTY_NOTICES.txt"]
 # Licences shipped with the portable archive (the documentation is on GitHub).
-PORTABLE_FILES = ["LICENSE"]
+PORTABLE_FILES = ["LICENSE", "licenses/THIRD_PARTY_NOTICES.txt"]
 # Must match the settings file the program looks for next to its exe
 # (settings::PORTABLE_FILE, or main::SETTINGS_FILE for eframe's app.ron).
 PORTABLE_SETTINGS = "qswitch.json"
