@@ -62,14 +62,19 @@ pub enum Icon {
     // Moving about.
     Prev,
     Next,
-    /// The folder above.
+    /// The folder above; the previous match of a search (metalamp).
     Up,
+    /// The next match of a search: `Up` turned over (metalamp).
+    Down,
     /// Thumbnails: four squares.
     Gallery,
     /// A list of headings, two of them indented.
     Contents,
     /// A plain list: a playlist.
     List,
+    /// Rows of a small picture and a line: a list of recordings or videos
+    /// (qrec: the button of the recordings window).
+    MediaList,
     Sort,
     // Viewing and editing.
     ZoomIn,
@@ -115,6 +120,9 @@ pub enum Icon {
     /// Two arcs round a centre, each ending in a solid triangle at three
     /// and nine o'clock (the common sync sign): scan or load again (metalamp).
     Refresh,
+    /// Restore a setting's default: one clockwise ring with a filled
+    /// triangular head on the right, pointing down (MetalMD).
+    Reset,
     /// A picture: a frame with a sun and hills (metalamp: the cover's
     /// toggle).
     Image,
@@ -169,9 +177,11 @@ impl Icon {
         Icon::Prev,
         Icon::Next,
         Icon::Up,
+        Icon::Down,
         Icon::Gallery,
         Icon::Contents,
         Icon::List,
+        Icon::MediaList,
         Icon::Sort,
         Icon::ZoomIn,
         Icon::ZoomOut,
@@ -203,6 +213,7 @@ impl Icon {
         Icon::Repeat,
         Icon::RepeatOne,
         Icon::Refresh,
+        Icon::Reset,
         Icon::Image,
         Icon::Library,
         Icon::Continuous,
@@ -224,17 +235,10 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
     let p = |x: f32, y: f32| c + vec2(x, y) * k;
     let pen = |width: f32| Stroke::new(width * k, color);
     let line = pen(LINE);
-    let polyline =
-        |points: &[(f32, f32)]| Shape::line(points.iter().map(|&(x, y)| p(x, y)).collect(), line);
-    let closed = |points: &[(f32, f32)]| {
-        Shape::closed_line(points.iter().map(|&(x, y)| p(x, y)).collect(), line)
-    };
+    let polyline = |points: &[(f32, f32)]| Shape::line(points.iter().map(|&(x, y)| p(x, y)).collect(), line);
+    let closed = |points: &[(f32, f32)]| Shape::closed_line(points.iter().map(|&(x, y)| p(x, y)).collect(), line);
     let solid = |points: &[(f32, f32)], color: Color32| {
-        Shape::convex_polygon(
-            points.iter().map(|&(x, y)| p(x, y)).collect(),
-            color,
-            Stroke::NONE,
-        )
+        Shape::convex_polygon(points.iter().map(|&(x, y)| p(x, y)).collect(), color, Stroke::NONE)
     };
     let rect = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(p(x, y), vec2(w, h) * k);
     match icon {
@@ -283,38 +287,62 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
             }
         }
         Icon::Refresh => {
-            // As the common sync sign: two arcs of 122° round the centre,
-            // clockwise, each ending in a solid triangle whose flat base
-            // straddles the ring, at three and nine o'clock, pointing down
-            // on the right and up on the left; the arcs start well clear of
-            // the other head.
-            let r = 4.3 * k;
+            // As the common sync sign (Lucide's refresh-cw, VS Code's): two
+            // arcs round the centre, clockwise, each from nine (three)
+            // o'clock past the top (bottom), going on straight along its
+            // last tangent into the corner of an arrowhead drawn as a right
+            // angle of lines, one arm up the side, the other back across:
+            // pointing down and right at the top right, up and left at the
+            // bottom left. Solid triangles straddling the ring looked heavy.
+            let r = 6.3;
             for t in [1.0f32, -1.0] {
-                let half = if t > 0.0 { 0.0 } else { PI };
-                let (from, to) = (222f32.to_radians() + half, 344f32.to_radians() + half);
-                let arc: Vec<Pos2> = (0..=16)
+                let q = |x: f32, y: f32| p(x * t, y * t);
+                let mut path: Vec<Pos2> = (0..=18)
                     .map(|i| {
-                        let a = from + (to - from) * i as f32 / 16.0;
-                        c + r * vec2(a.cos(), a.sin())
+                        let a = PI + 0.75 * PI * i as f32 / 18.0;
+                        q(r * a.cos(), r * a.sin())
                     })
                     .collect();
-                painter.circle_filled(arc[0], 0.725 * k, color);
-                painter.add(Shape::line(arc, pen(1.45)));
-                let q = |x: f32, y: f32| p(x * t, y * t);
-                painter.add(Shape::convex_polygon(
-                    vec![q(2.0, -1.3), q(6.8, -1.3), q(4.4, 2.2)],
-                    color,
-                    Stroke::NONE,
-                ));
+                // The corner under the arc's right end, along its tangent
+                // (1, 1) from where it ends at half past one.
+                let e = r * std::f32::consts::FRAC_1_SQRT_2;
+                let corner = (r, -e + (r - e));
+                path.push(q(corner.0, corner.1));
+                round_line(painter, path, line);
+                let arm = 3.6;
+                round_line(
+                    painter,
+                    rounded(
+                        &[
+                            q(corner.0, corner.1 - arm),
+                            q(corner.0, corner.1),
+                            q(corner.0 - arm, corner.1),
+                        ],
+                        &[0.0, 0.5 * k, 0.0],
+                    ),
+                    line,
+                );
             }
         }
+        Icon::Reset => {
+            // The head overlaps the ring at three o'clock; both are scaled
+            // from the same 14-point geometry used by MetalMD's Text panel.
+            let radius = 4.5;
+            let arc = (0..=36)
+                .map(|i| {
+                    let angle = (55.0 + 305.0 * i as f32 / 36.0).to_radians();
+                    p(-0.75 + angle.cos() * radius, angle.sin() * radius)
+                })
+                .collect();
+            painter.add(Shape::line(arc, pen(1.8)));
+            let head_x = radius - 0.75;
+            painter.add(solid(
+                &[(head_x - 2.65, -0.9), (head_x + 2.65, -0.9), (head_x, 2.35)],
+                color,
+            ));
+        }
         Icon::Image => {
-            painter.rect_stroke(
-                rect(-6.0, -5.0, 12.0, 10.0),
-                1.5 * k,
-                line,
-                StrokeKind::Middle,
-            );
+            painter.rect_stroke(rect(-6.0, -5.0, 12.0, 10.0), 1.5 * k, line, StrokeKind::Middle);
             painter.circle_filled(p(-2.6, -2.0), 1.25 * k, color);
             painter.add(polyline(&[
                 (-5.3, 4.3),
@@ -396,61 +424,23 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
             // corner meets the front flap to where the flap's top is, and
             // the flap opened forward: a parallelogram leaning right, sharp
             // only where it leaves the back's corner.
-            let back = [
-                (-4.5, 5.0),
-                (-6.5, 5.0),
-                (-6.5, -5.0),
-                (-2.0, -5.0),
-                (-0.5, -3.0),
-                (5.0, -3.0),
-                (5.0, -0.5),
-            ];
+            let back = [(-4.5, 5.0), (-6.5, 5.0), (-6.5, -5.0), (-2.0, -5.0), (-0.5, -3.0), (5.0, -3.0), (5.0, -0.5)];
             let back: Vec<Pos2> = back.iter().map(|&(x, y)| p(x, y)).collect();
-            round_line(
-                painter,
-                rounded(&back, &[0.0, 2.0, 2.0, 1.2, 1.2, 2.0, 0.0].map(|r| r * k)),
-                line,
-            );
-            let flap = [
-                (-4.5, 5.0),
-                (-2.0, -0.5),
-                (7.0, -0.5),
-                (4.5, 5.0),
-                (-4.5, 5.0),
-            ];
+            round_line(painter, rounded(&back, &[0.0, 2.0, 2.0, 1.2, 1.2, 2.0, 0.0].map(|r| r * k)), line);
+            let flap = [(-4.5, 5.0), (-2.0, -0.5), (7.0, -0.5), (4.5, 5.0), (-4.5, 5.0)];
             let flap: Vec<Pos2> = flap.iter().map(|&(x, y)| p(x, y)).collect();
-            round_line(
-                painter,
-                rounded(&flap, &[0.0, 1.5, 1.5, 1.5, 0.0].map(|r| r * k)),
-                line,
-            );
+            round_line(painter, rounded(&flap, &[0.0, 1.5, 1.5, 1.5, 0.0].map(|r| r * k)), line);
         }
         Icon::Continuous => {
             // Two pages one under another, the lower one cut by the edge.
-            painter.rect_stroke(
-                rect(-4.5, -7.0, 9.0, 7.5),
-                1.0 * k,
-                line,
-                StrokeKind::Middle,
-            );
-            painter.add(polyline(&[
-                (-4.5, 7.0),
-                (-4.5, 2.5),
-                (4.5, 2.5),
-                (4.5, 7.0),
-            ]));
+            painter.rect_stroke(rect(-4.5, -7.0, 9.0, 7.5), 1.0 * k, line, StrokeKind::Middle);
+            painter.add(polyline(&[(-4.5, 7.0), (-4.5, 2.5), (4.5, 2.5), (4.5, 7.0)]));
             painter.line_segment([p(-2.5, -4.5), p(2.5, -4.5)], pen(1.0));
             painter.line_segment([p(-2.5, -2.0), p(2.5, -2.0)], pen(1.0));
         }
         Icon::SinglePage => {
             // A page with a folded corner and two lines of text.
-            painter.add(closed(&[
-                (-4.5, -6.0),
-                (1.0, -6.0),
-                (4.5, -2.5),
-                (4.5, 6.0),
-                (-4.5, 6.0),
-            ]));
+            painter.add(closed(&[(-4.5, -6.0), (1.0, -6.0), (4.5, -2.5), (4.5, 6.0), (-4.5, 6.0)]));
             painter.add(polyline(&[(1.0, -6.0), (1.0, -2.5), (4.5, -2.5)]));
             painter.line_segment([p(-2.5, 0.5), p(2.5, 0.5)], pen(1.0));
             painter.line_segment([p(-2.5, 3.0), p(2.5, 3.0)], pen(1.0));
@@ -458,22 +448,12 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
         Icon::FitWidth => {
             // A window, and a page as wide as its inside, running off the
             // top and the bottom.
-            painter.rect_stroke(
-                rect(-6.5, -5.5, 13.0, 11.0),
-                1.5 * k,
-                line,
-                StrokeKind::Middle,
-            );
+            painter.rect_stroke(rect(-6.5, -5.5, 13.0, 11.0), 1.5 * k, line, StrokeKind::Middle);
             painter.rect_filled(rect(-3.75, -4.85, 7.5, 9.7), 0.0, color);
         }
         Icon::FitPage => {
             // A window with a whole page inside it, room all round.
-            painter.rect_stroke(
-                rect(-6.5, -5.5, 13.0, 11.0),
-                1.5 * k,
-                line,
-                StrokeKind::Middle,
-            );
+            painter.rect_stroke(rect(-6.5, -5.5, 13.0, 11.0), 1.5 * k, line, StrokeKind::Middle);
             painter.rect_filled(rect(-2.5, -3.25, 5.0, 6.5), 0.0, color);
         }
         Icon::ActualSize => {
@@ -493,11 +473,7 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
                 let (tx, ty) = (6.0 * dx, 6.0 * dy);
                 // The head's base on the shaft, its sides across it.
                 let (bx, by) = (tx - 2.2 * dx, ty - 2.2 * dy);
-                painter.add(polyline(&[
-                    (bx - 2.2 * dy, by - 2.2 * dx),
-                    (tx, ty),
-                    (bx + 2.2 * dy, by + 2.2 * dx),
-                ]));
+                painter.add(polyline(&[(bx - 2.2 * dy, by - 2.2 * dx), (tx, ty), (bx + 2.2 * dy, by + 2.2 * dx)]));
             }
         }
         Icon::SelectText => {
@@ -511,70 +487,32 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
         Icon::Print => {
             // The paper going in, behind the body; the body; the printed
             // sheet over its front; the light.
-            painter.rect_stroke(
-                rect(-4.0, -6.5, 8.0, 5.5),
-                1.0 * k,
-                line,
-                StrokeKind::Middle,
-            );
+            painter.rect_stroke(rect(-4.0, -6.5, 8.0, 5.5), 1.0 * k, line, StrokeKind::Middle);
             painter.rect_filled(rect(-6.5, -2.5, 13.0, 6.0), 2.0 * k, fill);
-            painter.rect_stroke(
-                rect(-6.5, -2.5, 13.0, 6.0),
-                2.0 * k,
-                line,
-                StrokeKind::Middle,
-            );
+            painter.rect_stroke(rect(-6.5, -2.5, 13.0, 6.0), 2.0 * k, line, StrokeKind::Middle);
             painter.rect_filled(rect(-4.0, 1.0, 8.0, 5.5), 1.0 * k, fill);
             painter.rect_stroke(rect(-4.0, 1.0, 8.0, 5.5), 1.0 * k, line, StrokeKind::Middle);
             painter.circle_filled(p(4.3, -0.5), 0.8 * k, color);
         }
         Icon::Sidebar => {
             // A window with a panel on its left.
-            painter.rect_stroke(
-                rect(-6.5, -5.0, 13.0, 10.0),
-                1.5 * k,
-                line,
-                StrokeKind::Middle,
-            );
+            painter.rect_stroke(rect(-6.5, -5.0, 13.0, 10.0), 1.5 * k, line, StrokeKind::Middle);
             painter.line_segment([p(-2.0, -5.0), p(-2.0, 5.0)], line);
             painter.line_segment([p(-5.0, -2.0), p(-3.5, -2.0)], pen(1.0));
             painter.line_segment([p(-5.0, 0.0), p(-3.5, 0.0)], pen(1.0));
         }
         Icon::Folder => {
-            painter.add(closed(&[
-                (-6.5, -5.0),
-                (-2.0, -5.0),
-                (-0.5, -3.0),
-                (6.5, -3.0),
-                (6.5, 5.0),
-                (-6.5, 5.0),
-            ]));
+            painter.add(closed(&[(-6.5, -5.0), (-2.0, -5.0), (-0.5, -3.0), (6.5, -3.0), (6.5, 5.0), (-6.5, 5.0)]));
         }
         Icon::File => {
             // A page with its top right corner folded.
-            painter.add(closed(&[
-                (-4.5, -6.0),
-                (1.0, -6.0),
-                (4.5, -2.5),
-                (4.5, 6.0),
-                (-4.5, 6.0),
-            ]));
+            painter.add(closed(&[(-4.5, -6.0), (1.0, -6.0), (4.5, -2.5), (4.5, 6.0), (-4.5, 6.0)]));
             painter.add(polyline(&[(1.0, -6.0), (1.0, -2.5), (4.5, -2.5)]));
         }
         Icon::Copy => {
-            painter.rect_stroke(
-                rect(-6.0, -7.0, 8.0, 10.0),
-                1.5 * k,
-                line,
-                StrokeKind::Middle,
-            );
+            painter.rect_stroke(rect(-6.0, -7.0, 8.0, 10.0), 1.5 * k, line, StrokeKind::Middle);
             painter.rect_filled(rect(-2.0, -3.0, 8.0, 10.0), 1.5 * k, fill);
-            painter.rect_stroke(
-                rect(-2.0, -3.0, 8.0, 10.0),
-                1.5 * k,
-                line,
-                StrokeKind::Middle,
-            );
+            painter.rect_stroke(rect(-2.0, -3.0, 8.0, 10.0), 1.5 * k, line, StrokeKind::Middle);
         }
         Icon::Check => {
             painter.add(polyline(&[(-5.0, 0.5), (-1.5, 4.0), (5.0, -3.5)]));
@@ -582,19 +520,9 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
         Icon::Delete => {
             // A bin: the handle, the lid, the body narrowing downwards and
             // two ribs.
-            painter.add(polyline(&[
-                (-2.2, -4.8),
-                (-2.2, -6.6),
-                (2.2, -6.6),
-                (2.2, -4.8),
-            ]));
+            painter.add(polyline(&[(-2.2, -4.8), (-2.2, -6.6), (2.2, -6.6), (2.2, -4.8)]));
             painter.line_segment([p(-6.2, -4.8), p(6.2, -4.8)], line);
-            painter.add(polyline(&[
-                (-4.4, -2.6),
-                (-3.5, 6.2),
-                (3.5, 6.2),
-                (4.4, -2.6),
-            ]));
+            painter.add(polyline(&[(-4.4, -2.6), (-3.5, 6.2), (3.5, 6.2), (4.4, -2.6)]));
             painter.line_segment([p(-1.3, -0.4), p(-1.1, 4.0)], pen(1.0));
             painter.line_segment([p(1.3, -0.4), p(1.1, 4.0)], pen(1.0));
         }
@@ -622,17 +550,14 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
             painter.line_segment([p(-6.0 * s, 0.0), p(5.7 * s, 0.0)], line);
             painter.add(polyline(&[(1.2 * s, -4.5), (6.0 * s, 0.0), (1.2 * s, 4.5)]));
         }
-        Icon::Up => {
-            painter.line_segment([p(0.0, 5.7), p(0.0, -6.0)], line);
-            painter.add(polyline(&[(-4.5, -1.2), (0.0, -6.0), (4.5, -1.2)]));
+        Icon::Up | Icon::Down => {
+            let s = if icon == Icon::Up { 1.0 } else { -1.0 };
+            painter.line_segment([p(0.0, 5.7 * s), p(0.0, -6.0 * s)], line);
+            painter.add(polyline(&[(-4.5, -1.2 * s), (0.0, -6.0 * s), (4.5, -1.2 * s)]));
         }
         Icon::Gallery => {
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
-                painter.rect_filled(
-                    Rect::from_center_size(p(3.2 * x, 3.2 * y), vec2(5.0, 5.0) * k),
-                    1.0 * k,
-                    color,
-                );
+                painter.rect_filled(Rect::from_center_size(p(3.2 * x, 3.2 * y), vec2(5.0, 5.0) * k), 1.0 * k, color);
             }
         }
         Icon::Contents | Icon::List => {
@@ -640,6 +565,13 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
             for (y, indent) in [(-4.0, 0.0), (0.0, indent), (4.0, indent)] {
                 painter.circle_filled(p(-5.0 + indent, y), 1.1 * k, color);
                 painter.line_segment([p(-2.5 + indent, y), p(6.0, y)], line);
+            }
+        }
+        Icon::MediaList => {
+            // As List, with a filled picture in place of each dot.
+            for y in [-4.5, 0.0, 4.5] {
+                painter.rect_filled(Rect::from_center_size(p(-4.5, y), vec2(4.0, 3.0) * k), 0.5 * k, color);
+                painter.line_segment([p(-0.5, y), p(6.5, y)], line);
             }
         }
         Icon::Sort => {
@@ -654,18 +586,10 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
         Icon::Fullscreen | Icon::ExitFullscreen => {
             // Corners at the edges with their arms along them, or set in
             // with their arms pointing out.
-            let (corner, arm) = if icon == Icon::Fullscreen {
-                (5.5, -3.5)
-            } else {
-                (2.0, 3.5)
-            };
+            let (corner, arm) = if icon == Icon::Fullscreen { (5.5, -3.5) } else { (2.0, 3.5) };
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
                 let (cx, cy) = (x * corner, y * corner);
-                painter.add(polyline(&[
-                    (cx + x * arm, cy),
-                    (cx, cy),
-                    (cx, cy + y * arm),
-                ]));
+                painter.add(polyline(&[(cx + x * arm, cy), (cx, cy), (cx, cy + y * arm)]));
             }
         }
         Icon::RotateLeft | Icon::RotateRight => {
@@ -681,11 +605,7 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
                 })
                 .collect();
             let tip = o + vec2(0.0, -r);
-            let mut head = vec![
-                tip + vec2(-2.0, -3.0) * k,
-                tip + vec2(2.6, 0.0) * k,
-                tip + vec2(-2.0, 3.0) * k,
-            ];
+            let mut head = vec![tip + vec2(-2.0, -3.0) * k, tip + vec2(2.6, 0.0) * k, tip + vec2(-2.0, 3.0) * k];
             if icon == Icon::RotateLeft {
                 for q in arc.iter_mut().chain(head.iter_mut()) {
                     q.x = 2.0 * c.x - q.x;
@@ -703,20 +623,11 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
             // A pencil from the bottom left, its point down: along `d`,
             // `n` across; where the point is sharpened, and the band by the
             // end.
-            let (d, n) = (
-                vec2(1.0, -1.0).normalized() * k,
-                vec2(1.0, 1.0).normalized() * k,
-            );
+            let (d, n) = (vec2(1.0, -1.0).normalized() * k, vec2(1.0, 1.0).normalized() * k);
             let tip = p(-5.7, 5.7);
             let at = |along: f32, across: f32| tip + d * along + n * across;
             painter.add(Shape::closed_line(
-                vec![
-                    tip,
-                    at(4.1, 2.3),
-                    at(14.3, 2.3),
-                    at(14.3, -2.3),
-                    at(4.1, -2.3),
-                ],
+                vec![tip, at(4.1, 2.3), at(14.3, 2.3), at(14.3, -2.3), at(4.1, -2.3)],
                 line,
             ));
             painter.line_segment([at(4.1, 2.3), at(4.1, -2.3)], pen(1.0));
@@ -725,36 +636,19 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
         Icon::Text => {
             // A large and a small "A" with rounded apexes and round ends:
             // (apex, left foot, right foot, crossbar height).
-            for ((ax, ay), left, right, bar) in
-                [((-3.0, -6.0), -7.0, 1.0, 2.0), ((4.5, -0.5), 2.0, 7.0, 3.8)]
-            {
+            for ((ax, ay), left, right, bar) in [((-3.0, -6.0), -7.0, 1.0, 2.0), ((4.5, -0.5), 2.0, 7.0, 3.8)] {
                 let foot = 6.0;
                 let legs = [p(left, foot), p(ax, ay), p(right, foot)];
                 round_line(painter, rounded(&legs, &[0.0, 1.5 * k, 0.0]), line);
                 let t = (foot - bar) / (foot - ay);
-                round_line(
-                    painter,
-                    vec![
-                        p(left + (ax - left) * t, bar),
-                        p(right + (ax - right) * t, bar),
-                    ],
-                    line,
-                );
+                round_line(painter, vec![p(left + (ax - left) * t, bar), p(right + (ax - right) * t, bar)], line);
             }
         }
         Icon::Cut => {
             // Two rings on the left, a handle from each crossing the other
             // in the middle into a solid blade pointing right, rounded on
             // its outer edge at the tip (qrec).
-            let blade = [
-                (-1.1, -0.9),
-                (5.1, -5.15),
-                (5.9, -5.2),
-                (6.5, -4.8),
-                (6.8, -4.2),
-                (6.8, -3.8),
-                (1.2, 0.1),
-            ];
+            let blade = [(-1.1, -0.9), (5.1, -5.15), (5.9, -5.2), (6.5, -4.8), (6.8, -4.2), (6.8, -3.8), (1.2, 0.1)];
             for side in [-1.0f32, 1.0] {
                 let centre = vec2(-4.6, 3.6 * side);
                 painter.circle_stroke(p(centre.x, centre.y), 1.6 * k, pen(1.4));
@@ -823,10 +717,7 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
             // Two triangles and a bar: |◀◀ or ▶▶|.
             let s = if icon == Icon::SkipBack { -1.0 } else { 1.0 };
             for x in [-5.4, -0.3] {
-                painter.add(solid(
-                    &[(x * s, -4.5), ((x + 5.1) * s, 0.0), (x * s, 4.5)],
-                    color,
-                ));
+                painter.add(solid(&[(x * s, -4.5), ((x + 5.1) * s, 0.0), (x * s, 4.5)], color));
             }
             painter.line_segment([p(5.7 * s, -4.5), p(5.7 * s, 4.5)], pen(1.3));
         }
@@ -839,14 +730,7 @@ pub fn paint(painter: &Painter, icon: Icon, c: Pos2, size: f32, color: Color32, 
             let o = p(-2.3, 0.0);
             let at = |x: f32, y: f32| o + vec2(x, y) * k;
             painter.add(Shape::convex_polygon(
-                vec![
-                    at(-4.2, -2.0),
-                    at(-1.6, -2.0),
-                    at(1.6, -4.9),
-                    at(1.6, 4.9),
-                    at(-1.6, 2.0),
-                    at(-4.2, 2.0),
-                ],
+                vec![at(-4.2, -2.0), at(-1.6, -2.0), at(1.6, -4.9), at(1.6, 4.9), at(-1.6, 2.0), at(-4.2, 2.0)],
                 color,
                 Stroke::NONE,
             ));
@@ -884,19 +768,14 @@ fn rounded(points: &[Pos2], radius: &[f32]) -> Vec<Pos2> {
             continue;
         }
         let (prev, next) = (points[i - 1], points[i + 1]);
-        let r = radius
-            .min((prev - p).length() / 2.0)
-            .min((next - p).length() / 2.0);
+        let r = radius.min((prev - p).length() / 2.0).min((next - p).length() / 2.0);
         let start = p + (prev - p).normalized() * r;
         let end = p + (next - p).normalized() * r;
         // A quadratic Bézier with the corner as its control point.
         for k in 0..=STEPS {
             let t = k as f32 / STEPS as f32;
             let u = 1.0 - t;
-            out.push(
-                (start.to_vec2() * (u * u) + p.to_vec2() * (2.0 * u * t) + end.to_vec2() * (t * t))
-                    .to_pos2(),
-            );
+            out.push((start.to_vec2() * (u * u) + p.to_vec2() * (2.0 * u * t) + end.to_vec2() * (t * t)).to_pos2());
         }
     }
     out
